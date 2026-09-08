@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Run a KLayout DRC rule against every GDS file in a directory."""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import json
+import subprocess
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+
+DEFAULT_RULE_DIR = Path("/Users/kanobailey/TR-1um-prod/libs.tech/klayout/tech/drc")
+DEFAULT_RULE_NAME = "run.drc"
+DEFAULT_SUMMARY_NAME = "drc_summary.json"
+
+
+def summarize_report(report_path: Path) -> dict[str, object]:
+    """Return the violation totals and rule counts from one KLayout report."""
+    root = ET.parse(report_path).getroot()
+    rules = Counter(
+        item.findtext("category", default="").strip().strip("'")
+        for item in root.findall(".//item")
+    )
+    return {
+        "report": report_path.name,
+        "violations": sum(rules.values()),
+        "rules": dict(sorted(rules.items())),
+    }
+
+
+def write_summary(summary_path: Path, reports: list[Path]) -> None:
+    """Write a JSON summary keyed by GDS filename."""
+    summary = {
+        "reports": {
+            report.with_suffix(".gds").name: summarize_report(report)
+            for report in reports
+        }
+    }
+    summary_path.write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def run_drc(
+    gds_dir: Path,
+    rule_dir: Path = DEFAULT_RULE_DIR,
+    klayout: str = "klayout",
+    rule_name: str = DEFAULT_RULE_NAME,
+    summary_path: Path | None = None,
+) -> int:
+    """Run the DRC rule for every GDS file and return the number processed."""
+    gds_dir = gds_dir.resolve()
+    rule_dir = rule_dir.resolve()
+    rule_path = rule_dir / rule_name
+    summary_path = (summary_path or gds_dir / DEFAULT_SUMMARY_NAME).resolve()
+
+    if not gds_dir.is_dir():
+        raise FileNotFoundError(f"GDS directory not found: {gds_dir}")
+    if not rule_path.is_file():
+        raise FileNotFoundError(f"DRC rule file not found: {rule_path}")
+
+    gds_files = sorted(
+        path for path in gds_dir.iterdir() if path.is_file() and path.suffix.lower() == ".gds"
+    )
+
+    reports = []
+    for gds_path in gds_files:
+        report_path = gds_path.with_suffix(".lyrdb")
+        command = [
+            klayout,
+            "-b",
+            "-r",
+            str(rule_path),
+            "-rd",
+            f"input={gds_path}",
+            "-rd",
+            f"report={report_path}",
+        ]
+        print(f"Running DRC: {gds_path.name} -> {report_path.name}")
+        subprocess.run(command, check=True)
+        reports.append(report_path)
+
+    write_summary(summary_path, reports)
+    print(f"Wrote DRC summary: {summary_path}")
+    print(f"Processed {len(gds_files)} GDS file(s).")
+    return len(gds_files)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run KLayout DRC on every GDS file in gds/base."
+    )
+    parser.add_argument(
+        "--gds-dir",
+        type=Path,
+        default=Path.cwd() / "gds" / "base",
+        help="Directory containing GDS files (default: ./gds/base)",
+    )
+    parser.add_argument(
+        "--rule-dir",
+        type=Path,
+        default=DEFAULT_RULE_DIR,
+        help=f"Directory containing the DRC rule (default: {DEFAULT_RULE_DIR})",
+    )
+    parser.add_argument(
+        "--rule-name",
+        default=DEFAULT_RULE_NAME,
+        help=f"DRC rule filename (default: {DEFAULT_RULE_NAME})",
+    )
+    parser.add_argument(
+        "--klayout",
+        default="klayout",
+        help="KLayout executable or path (default: klayout)",
+    )
+    parser.add_argument(
+        "--summary",
+        type=Path,
+        help=f"Summary JSON path (default: GDS_DIR/{DEFAULT_SUMMARY_NAME})",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    run_drc(
+        args.gds_dir,
+        args.rule_dir,
+        args.klayout,
+        args.rule_name,
+        args.summary,
+    )
+
+
+if __name__ == "__main__":
+    main()
