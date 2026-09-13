@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+import klayout.db as db
+from termcolor import cprint
+
+
+ORDER_TO_LOCAL_GDS = {
+    "ORD-260530-005051-01": "tr_1um_i2c_slave_async.gds",
+    "ORD-260530-202824-01": "tr_1um_ishikai01.gds",
+    "ORD-260530-202824-02": "tr_1um_ishikai02.gds",
+    "ORD-260605-053628-01": "tr_1um_kyoto_ths_01.gds",
+    "ORD-260605-053628-02": "tr_1um_kyoto_ths_02.gds",
+    "ORD-260706-001837-01": "tr_1um_sanken.gds",
+    "ORD-260723-215727-01": "tr_1um_fujimoto_kuniaki.gds",
+    "ORD-260722-033310-01": "tr_1um_fujimoto_kuniaki2.gds",
+    "ORD-260820-054538-01": "tr_1um_ZEP.gds",
+    "ORD-260614-000834-01": "tr_1um_atmarktechno.gds",
+}
+
+
+def normalize_name(value: str | None) -> str:
+    if value is None:
+        return ""
+    value = value.strip()
+    value = re.sub(r"\.mdp$", "", value, flags=re.IGNORECASE)
+    value = re.sub(r"\.gds$", "", value, flags=re.IGNORECASE)
+    return re.sub(r"[^A-Za-z0-9_]+", "_", value).strip("_")
+
+
+def find_gds_files(directory: str | os.PathLike[str], recursive: bool = False):
+    """Return .gds files in the given directory."""
+    base = Path(directory).resolve()
+    if not base.exists():
+        cprint(f"Error: Directory '{base}' does not exist.", "red", attrs=["bold"], file=sys.stderr)
+        return []
+    if not base.is_dir():
+        cprint(f"Error: '{base}' is not a directory.", "red", attrs=["bold"], file=sys.stderr)
+        return []
+
+    pattern = "**/*.gds" if recursive else "*.gds"
+    return sorted(base.glob(pattern), key=lambda p: p.name)
+
+
+def load_manifest_entries(manifest_path: Path):
+    """Return the user entries from the project manifest that have ORD mapping."""
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"Manifest not found: {manifest_path}")
+
+    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entries = manifest_data.get("entries", [])
+    return [entry for entry in entries if isinstance(entry, dict) and entry.get("type") == "user" and entry.get("orderId")]
+
+
+def resolve_local_source_path(order_id: str, source_dir: Path) -> Path | None:
+    """Map an ORD to the corresponding local GDS file in the selected source directory."""
+    local_name = ORDER_TO_LOCAL_GDS.get(order_id)
+    candidates: list[Path] = []
+
+    if local_name:
+        candidates.append((source_dir / local_name).resolve())
+
+    stem = normalize_name(local_name)
+    for file_path in find_gds_files(source_dir, recursive=False):
+        if file_path.stem == stem or normalize_name(file_path.stem) == stem:
+            candidates.append(file_path.resolve())
+
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+
+    cprint(f"Error: no local GDS source found for {order_id} in {source_dir}; skipping.", "red", attrs=["bold"], file=sys.stderr)
+    return None
+
+
+def copy_cell_shapes(source_cell, target_cell):
+    """Clear and replace target cell geometry with the source cell geometry."""
+    target_cell.clear()
+    for layer_id in source_cell.layout().layer_indices():
+        layer_info = source_cell.layout().get_info(layer_id)
+        target_layer_id = target_cell.layout().insert_layer(layer_info)
+        target_cell.shapes(target_layer_id).insert(source_cell.shapes(layer_id))
+
+
+def replace_cell_with_source(target_layout, target_cell_name, source_top):
+    """Replace a target aggregate cell using the source top-cell geometry."""
+    if not target_layout.has_cell(target_cell_name):
+        raise KeyError(f"Aggregate cell '{target_cell_name}' not found")
+    target_cell = target_layout.cell(target_cell_name)
+    copy_cell_shapes(source_top, target_cell)
+
+
+def copy_cell_hierarchy(target_layout, target_cell_name, source_top):
+    """Copy the full source cell hierarchy under the target aggregate cell name."""
+    if target_layout.has_cell(target_cell_name):
+        target_cell = target_layout.cell(target_cell_name)
+        target_cell.clear()
+    else:
+        target_cell = target_layout.create_cell(target_cell_name)
+
+    try:
+        target_cell.copy_tree(source_top)
+    except Exception as exc:  # pragma: no cover - runtime API availability is environment-specific
+        raise RuntimeError(f"Failed to copy full hierarchy for {target_cell_name}: {exc}") from exc
+
+
+def merge_manifest_cells_to_aggregate(top_file_path, output_file_path, source_dir, manifest_path, mode):
+    """Merge source GDS files into the aggregate layout in replace or hierarchy mode."""
+    if mode not in {"replace", "hierarchy"}:
+        raise ValueError(f"Unsupported mode '{mode}'")
+
+    target_layout = db.Layout()
+    target_layout.read(str(top_file_path))
+
+    manifest_entries = load_manifest_entries(Path(manifest_path))
+    processed = 0
+
+    for entry in manifest_entries:
+        order_id = entry.get("orderId")
+        target_cell_name = entry.get("gdsTopCell")
+        if not target_cell_name:
+            cprint(f"Warning: manifest entry with orderId {order_id} has no gdsTopCell; skipping.", "yellow", file=sys.stderr)
+            continue
+
+        source_gds_path = resolve_local_source_path(order_id, Path(source_dir))
+        if source_gds_path is None:
+            continue
+
+        if not target_layout.has_cell(target_cell_name):
+            cprint(
+                f"Error: aggregate cell '{target_cell_name}' not found in {top_file_path}; skipping.",
+                "red",
+                attrs=["bold"],
+                file=sys.stderr,
+            )
+            continue
+
+        source_layout = db.Layout()
+        source_layout.read(str(source_gds_path))
+        source_top = source_layout.top_cell()
+        if source_top is None:
+            cprint(f"Warning: no top cell in {source_gds_path.name}; skipping.", "yellow", file=sys.stderr)
+            continue
+
+        if mode == "replace":
+            replace_cell_with_source(target_layout, target_cell_name, source_top)
+        else:
+            copy_cell_hierarchy(target_layout, target_cell_name, source_top)
+
+        print(f"Updated {target_cell_name} from {source_gds_path.name} [{mode}]")
+        processed += 1
+
+    output_file_path.parent.mkdir(parents=True, exist_ok=True)
+    target_layout.write(str(output_file_path))
+    cprint(f"Successfully saved merged layout to {output_file_path} ({processed} cells updated)", "green")
+    return processed
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Replace aggregate ORD cells with either the verified shape data or the full source hierarchy from a configurable GDS directory."
+    )
+    parser.add_argument("gds_top", nargs="?", default="../project/ALL_GDSII_MDP.gds", help="Aggregate GDS file to update.")
+    parser.add_argument("--gds-dir", "-d", default="gds/mdp", help="Directory containing the source GDS files to merge in.")
+    parser.add_argument("--manifest", default="../project/manifest.json", help="Project manifest containing ORD-to-cell mapping.")
+    parser.add_argument("--gds_out", "-o", help="Output GDS file (default: replace the input aggregate)")
+    parser.add_argument(
+        "--mode",
+        choices=["replace", "hierarchy"],
+        default="replace",
+        help="replace copies only the top-cell layer shapes; hierarchy copies the full source cell tree.",
+    )
+
+    args = parser.parse_args()
+
+    gds_top = Path(args.gds_top).resolve()
+    output_path = Path(args.gds_out).resolve() if args.gds_out else gds_top
+    source_dir = Path(args.gds_dir).resolve()
+    manifest_path = Path(args.manifest).resolve()
+
+    merge_manifest_cells_to_aggregate(gds_top, output_path, source_dir, manifest_path, args.mode)

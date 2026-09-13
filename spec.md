@@ -206,6 +206,124 @@ for IP62 processing, writing the converted files to `gds/mdp`.
 - Missing input directories, missing converter or rule files, invalid input
   files, or converter failures must produce a clear non-zero failure.
 
+## `gds_merge.py`
+
+### Purpose
+
+Merge the verified source geometry for each aggregate ORD cell into the top-level
+aggregate GDS, with two distinct behaviors selected by `--mode`:
+
+- `replace`: copy the top-cell layer shapes into the target aggregate cell
+- `hierarchy`: copy the full source cell tree into the target aggregate cell
+
+This supports both the final MDP replacement workflow and the creation of a
+pre-MDP aggregate variant that preserves the original fixed-design hierarchy.
+
+### Runtime
+
+- Python 3.10 or newer.
+- The script depends on the KLayout Python API via `import klayout.db as db`.
+- It is intended to run in a KLayout-enabled Python environment.
+
+### Inputs
+
+- `gds_top` is a positional argument naming the aggregate GDS file to be
+  updated.
+- `--gds-dir` / `-d` selects the directory containing the source GDS files to
+  merge in. It may point at `gds/mdp`, `gds/fix`, or other compatible GDS
+  directories.
+- `--manifest` selects the project manifest containing the aggregate ORD to
+  cell mapping. It defaults to `../project/manifest.json`.
+- `--gds_out` / `-o` selects the output path for the merged GDS. If omitted,
+  the input aggregate file is overwritten in place.
+- `--mode` selects the merge semantics. Supported values are:
+  - `replace` for direct top-cell shape replacement
+  - `hierarchy` for copying the full source hierarchy into the target cell
+
+### Aggregate ORD mapping model
+
+The aggregate project manifest is the source of truth for the final cell names.
+Each user submission contributes an entry like:
+
+- `orderId`: a submission ORD such as `ORD-260530-005051-01`
+- `gdsTopCell`: the aggregate cell name such as `ORD_260530_005051_01`
+
+The source directory may contain files with ordinary `.gds` names, not
+necessarily `.mdp.gds` names. The merge logic therefore maps a manifest ORD to
+its corresponding local GDS filename by a known mapping such as:
+
+- `ORD-260530-005051-01` -> `tr_1um_i2c_slave_async.gds`
+- `ORD-260530-202824-01` -> `tr_1um_ishikai01.gds`
+- `ORD-260530-202824-02` -> `tr_1um_ishikai02.gds`
+- `ORD-260605-053628-01` -> `tr_1um_kyoto_ths_01.gds`
+- `ORD-260605-053628-02` -> `tr_1um_kyoto_ths_02.gds`
+- `ORD-260706-001837-01` -> `tr_1um_sanken.gds`
+- `ORD-260723-215727-01` -> `tr_1um_fujimoto_kuniaki.gds`
+- `ORD-260722-033310-01` -> `tr_1um_fujimoto_kuniaki2.gds`
+- `ORD-260820-054538-01` -> `tr_1um_ZEP.gds`
+- `ORD-260614-000834-01` -> `tr_1um_atmarktechno.gds`
+
+The mapping is therefore:
+
+- aggregate manifest ORD name -> aggregate cell in `ALL_GDSII_MDP.gds`
+- aggregate ORD name -> local source file in the selected GDS directory
+- source geometry -> aggregate cell replacement geometry
+
+### Merge behavior
+
+#### `replace` mode
+
+- The script reads the aggregate GDS layout and loads the user entries from the
+  project manifest.
+- For each manifest entry that has an `orderId` and a `gdsTopCell`, the script
+  resolves the matching local source GDS file in the selected directory.
+- If the selected source file is missing, the script prints an error and moves
+  on to the next entry.
+- If the aggregate cell is not present, the script prints an error and moves on.
+- When both are valid, the script loads the source file, reads its top cell,
+  clears the target aggregate cell, and copies each layer shape from the source
+  top cell into the aggregate cell.
+- This mode is intended for the final MDP replacement workflow, where the
+  verified source geometry should be applied without preserving the original
+  subcell tree.
+
+#### `hierarchy` mode
+
+- The script resolves the same source file for each ORD entry.
+- It loads the source layout and then copies the source cell tree under the
+  target aggregate cell name.
+- This preserves the original hierarchy and instance relationships instead of
+  replacing only the raw top-level layer shapes.
+- This mode is intended for creating a pre-MDP aggregate version that still
+  reflects the original fixed-design hierarchy.
+
+### Output behavior
+
+- The merged result is written to the output file path with the standard KLayout
+  `Layout.write()` call.
+- Re-running the utility replaces the destination output file as needed.
+- Successful completion prints each updated aggregate cell and the final saved
+  path.
+
+### Exit behavior
+
+- Missing manifest files, unreadable aggregate or source GDS files, or write
+  failures must raise a non-zero error.
+- A missing mapping or missing local source file is reported as a warning/error
+  but does not stop the batch from processing the remaining ORD entries.
+- A successful run exits without error and writes the merged aggregate GDS.
+
+### CLI examples
+
+```sh
+python3 gds_merge.py ../project/ALL_GDSII_MDP.gds \
+  --gds-dir gds/mdp --manifest ../project/manifest.json --mode replace
+
+python3 gds_merge.py ../project/ALL_GDSII_MDP.gds \
+  --gds-dir gds/fix --manifest ../project/manifest.json --mode hierarchy \
+  --gds_out /tmp/ALL_GDSII_PRE_MDP.gds
+```
+
 ## Mask-layer DRC
 
 ### Purpose
