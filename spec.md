@@ -324,6 +324,143 @@ python3 gds_merge.py ../project/ALL_GDSII_MDP.gds \
   --gds_out /tmp/ALL_GDSII_PRE_MDP.gds
 ```
 
+## Collinear-edge polygon checker
+
+### Purpose
+
+Provide a standalone KLayout-based checker that detects explicit GDS polygons
+containing overlapping collinear edges having the same direction. The checker
+is intended to identify duplicated or internally overlapping polygon edges that
+may be invisible in a layout view but can cause downstream processing errors.
+
+The planned program is `check_collinear_edges.py`. It is independent of
+`run_klayout_drc.py` and is not part of the PDK DRC rule invocation.
+
+### Runtime and inputs
+
+- Python 3.10 or newer.
+- KLayout's Python API via `import klayout.db as pya`.
+- The input is one readable GDS file supplied as a positional argument.
+- Every cell in the GDS layout is checked.
+- Cell-instance transforms are not applied; polygons are checked in each cell's
+  local coordinate system.
+- Only explicit `pya.Polygon` shapes are checked. Boxes, paths, text, PCell
+  instances, and geometry reached only through hierarchy traversal are ignored.
+- Polygon holes have no separate semantic treatment. The polygon's explicit
+  edge sequence is analyzed as supplied by KLayout.
+- Coordinates are compared exactly in layout database units. No geometric
+  tolerance is applied.
+
+### Edge representation
+
+For each explicit polygon, iterate its boundary edges in vertex order,
+including the closing edge from the final vertex to the first vertex. Degenerate
+zero-length edges are ignored.
+
+For an edge from `(x1, y1)` to `(x2, y2)`:
+
+1. Compute `dx = x2 - x1` and `dy = y2 - y1`.
+2. Compute `gcd = gcd(abs(dx), abs(dy))`.
+3. Reduce the direction to the minimal signed pair
+  `(direction_dy, direction_dx) = (dy / gcd, dx / gcd)`. Canonicalize its
+  sign so `direction_dx > 0`, or, for vertical edges, `direction_dx == 0`
+  and `direction_dy > 0`. Thus `0` and `180` degrees share a direction key,
+  as do `90` and `-90` degrees. This pair, rather than a floating-point
+  angle, is the canonical nominal direction key; the edge orientation is
+  retained separately by the `forward`/`reversed` flag.
+4. Transform both endpoints into a direction-aligned coordinate system using
+  exact integer projections. For direction pair `(direction_dy,
+  direction_dx)`, define:
+  - `along = direction_dx * x + direction_dy * y`
+  - `common = direction_dx * y - direction_dy * x`
+
+  These are the original coordinates rotated into the edge frame, scaled by
+  the common direction-vector length. The edge is horizontal in this frame;
+  no square root or floating-point rotation is required.
+5. Use the transformed common coordinate (the equal transformed Y coordinate)
+  and `(direction_dy, direction_dx)` as the edge-group keys.
+6. Store the transformed minimum and maximum X coordinates as the edge's
+  non-common-coordinate interval, together with its original endpoints and a
+  direction flag. The direction flag is `forward` when the original edge runs
+  from the lower transformed X coordinate to the higher transformed X
+  coordinate, and `reversed` otherwise.
+
+For exact grouping, the implementation must use only the reduced,
+sign-canonicalized direction pair `(direction_dy, direction_dx)` and must not compare
+floating-point angles. The `along` and `common` projection values above are
+the exact transformed coordinates used for dictionary keys, sorting, and
+overlap checks. Floating-point `atan2` values may be emitted as human-readable
+diagnostics only; they must never be dictionary keys, equality tests, or
+scan-line ordering criteria.
+
+### Scan-line detection
+
+For each `(direction, common-coordinate)` group:
+
+1. Sort the edge intervals by their minimum non-common coordinate.
+2. Sweep the sorted interval endpoints from low to high.
+3. Maintain the active forward and reversed edge sets independently.
+4. At each interval, report a violation when the newly active interval has a
+  nonzero-length overlap with an already active interval of the same
+  direction.
+5. Identical intervals are violations because their overlap length is
+  nonzero.
+6. Endpoint-only contact is not a violation. An overlap is valid only when
+  `overlap_start < overlap_end`.
+7. Opposite-direction overlap is tracked but is not itself a violation; only
+  multiple simultaneously active forward edges or multiple simultaneously
+  active reversed edges are flagged.
+8. Continue scanning after a finding so all violations in all cells and
+  polygons are reported.
+
+The checker must not compare edges from different cells or different layers,
+and edges from different polygons are not grouped together. The layer and
+datatype are part of the source identity for reporting even though the local
+polygon scan is performed independently.
+
+### Violation output
+
+Each finding must report:
+
+- source cell name;
+- layer number and datatype;
+- polygon index within that cell/layer shape collection;
+- both original edge endpoint pairs;
+- the canonical nominal angle or direction key;
+- the exact common-coordinate key; and
+- the nonzero overlap interval in transformed coordinates.
+
+Output must be deterministic: cells, layers, polygons, and findings are sorted
+by stable source order and coordinate values before printing. A summary count
+must be printed after all findings.
+
+### Exit behavior
+
+- Exit `0` when no violations are found.
+- Exit nonzero when one or more violations are found.
+- Missing, unreadable, or invalid GDS input must also exit nonzero with a clear
+  error.
+- A finding must not stop scanning; the process fails only after reporting all
+  findings.
+
+### Tests
+
+Unit tests are required for the edge grouping and scan-line logic, including:
+
+- overlapping same-direction edges, which must be reported;
+- identical same-direction edges, which must be reported;
+- overlapping opposite-direction edges, which must not be reported solely for
+  being opposite-direction;
+- endpoint-only contact, which must not be reported;
+- valid adjacent edges with no nonzero overlap;
+- arbitrary-angle collinear edges;
+- exact-coordinate grouping with no tolerance;
+- checking polygons in multiple cells independently; and
+- non-polygon shapes being ignored.
+
+The tests should exercise both the pure geometry functions and a small GDS
+fixture loaded through KLayout.
+
 ## Mask-layer DRC
 
 ### Purpose
