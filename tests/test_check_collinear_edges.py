@@ -5,7 +5,12 @@ import klayout.db as pya
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
-from check_collinear_edges import check_layout, find_edge_violations
+from check_collinear_edges import (
+    check_layout,
+    clean_path_points,
+    find_edge_violations,
+    find_path_violations,
+)
 
 
 def test_same_direction_overlap_is_reported():
@@ -86,3 +91,58 @@ def test_non_polygon_shapes_are_ignored():
     cell.shapes(layer).insert(pya.Box(0, 0, 10, 10))
     cell.shapes(layer).insert(pya.Path([pya.Point(0, 0), pya.Point(10, 0)], 2))
     assert check_layout(layout) == []
+
+
+def test_path_double_back_is_reported():
+    points = [(0, 0), (10, 0), (10, 5), (3, 5), (3, 0), (-5, 0)]
+    violations = find_path_violations(points, width=4)
+    assert [violation.kind for violation in violations] == ["double-back"]
+
+
+def test_path_parallel_double_back_at_exact_width_is_reported():
+    points = [(0, 0), (10, 0), (10, 4), (8, 4), (8, 8)]
+    violations = find_path_violations(points, width=4)
+    assert any(violation.kind == "double-back-width" for violation in violations)
+
+
+def test_path_parallel_double_back_at_non_width_is_not_reported():
+    points = [(0, 0), (10, 0), (10, 5), (8, 5), (8, 8)]
+    violations = find_path_violations(points, width=4)
+    assert not any(violation.kind == "double-back-width" for violation in violations)
+
+
+def test_path_short_first_segment_flush_is_reported():
+    points = [(0, 0), (10, 0), (10, 5), (2, 5), (2, 0), (5, 0)]
+    violations = find_path_violations(points, width=8)
+    assert any(violation.kind == "short-flush" for violation in violations)
+
+
+def test_path_flush_at_half_width_is_valid():
+    points = [(0, 0), (10, 0), (10, 5), (2, 5), (2, 0), (5, 0)]
+    violations = find_path_violations(points, width=6)
+    assert not any(violation.kind == "short-flush" for violation in violations)
+
+
+def test_path_duplicate_points_are_cleaned_before_analysis():
+    points = [(0, 0), (0, 0), (10, 0), (10, 0)]
+    assert clean_path_points(points) == [(0, 0), (10, 0)]
+    assert find_path_violations(points, width=4) == []
+
+
+def test_explicit_path_findings_are_reported_by_check_layout():
+    layout = pya.Layout()
+    cell = layout.create_cell("PATH_CELL")
+    layer = layout.layer(1, 0)
+    points = [
+        pya.Point(0, 0),
+        pya.Point(10, 0),
+        pya.Point(10, 5),
+        pya.Point(3, 5),
+        pya.Point(3, 0),
+        pya.Point(-5, 0),
+    ]
+    cell.shapes(layer).insert(pya.Path(points, 4))
+    findings = check_layout(layout)
+    assert len(findings) == 1
+    assert findings[0]["cell"] == "PATH_CELL"
+    assert findings[0]["path"] == 0

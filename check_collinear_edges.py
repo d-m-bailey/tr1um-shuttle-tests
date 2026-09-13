@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Find overlapping same-direction edges in explicit GDS polygons."""
+"""Find invalid collinear edges and path overlaps in explicit GDS shapes."""
 
 from __future__ import annotations
 
@@ -33,6 +33,18 @@ class EdgeViolation:
     second: Edge
     overlap_start: int
     overlap_end: int
+
+
+@dataclass(frozen=True)
+class PathViolation:
+    kind: str
+    first_index: int
+    second_index: int
+    first: Edge
+    second: Edge
+    overlap_start: int
+    overlap_end: int
+    width: int
 
 
 def direction_for_edge(start: Point, end: Point) -> Direction | None:
@@ -79,6 +91,106 @@ def polygon_edges(points: Sequence[Point]) -> list[Edge]:
         if edge is not None:
             edges.append(edge)
     return edges
+
+
+def clean_path_points(points: Sequence[Point]) -> list[Point]:
+    cleaned: list[Point] = []
+    for point in points:
+        if not cleaned or point != cleaned[-1]:
+            cleaned.append(point)
+    return cleaned
+
+
+def path_edges(points: Sequence[Point]) -> list[tuple[int, Edge]]:
+    cleaned = clean_path_points(points)
+    edges: list[tuple[int, Edge]] = []
+    for index in range(len(cleaned) - 1):
+        edge = make_edge(cleaned[index], cleaned[index + 1])
+        if edge is not None:
+            edges.append((index, edge))
+    return edges
+
+
+def find_path_violations(
+    points: Sequence[Point], width: int
+) -> list[PathViolation]:
+    indexed_edges = path_edges(points)
+    violations: list[PathViolation] = []
+
+    for first_position, (first_index, first) in enumerate(indexed_edges):
+        for second_index, second in indexed_edges[first_position + 1 :]:
+            if second_index <= first_index + 1:
+                continue
+            if first.direction != second.direction:
+                continue
+            overlap_start = max(first.minimum, second.minimum)
+            overlap_end = min(first.maximum, second.maximum)
+            if overlap_start >= overlap_end:
+                continue
+            if first.reversed == second.reversed:
+                continue
+            kind = "double-back" if first.common == second.common else None
+            if kind is None:
+                common_delta = abs(first.common - second.common)
+                direction_dy, direction_dx = first.direction
+                if common_delta**2 == width**2 * (
+                    direction_dx**2 + direction_dy**2
+                ):
+                    kind = "double-back-width"
+            if kind is not None:
+                violations.append(
+                    PathViolation(
+                        kind,
+                        first_index,
+                        second_index,
+                        first,
+                        second,
+                        overlap_start,
+                        overlap_end,
+                        width,
+                    )
+                )
+
+    if width > 0:
+        endpoint_indices = {0, len(indexed_edges) - 1}
+        for endpoint_position in endpoint_indices:
+            if endpoint_position < 0 or endpoint_position >= len(indexed_edges):
+                continue
+            first_index, first = indexed_edges[endpoint_position]
+            for second_position, (second_index, second) in enumerate(indexed_edges):
+                if second_position == endpoint_position:
+                    continue
+                if first.direction != second.direction or first.common != second.common:
+                    continue
+                overlap_start = max(first.minimum, second.minimum)
+                overlap_end = min(first.maximum, second.maximum)
+                if overlap_start >= overlap_end:
+                    continue
+                if 2 * (overlap_end - overlap_start) >= width:
+                    continue
+                violations.append(
+                    PathViolation(
+                        "short-flush",
+                        first_index,
+                        second_index,
+                        first,
+                        second,
+                        overlap_start,
+                        overlap_end,
+                        width,
+                    )
+                )
+
+    return sorted(
+        violations,
+        key=lambda violation: (
+            violation.kind,
+            violation.first_index,
+            violation.second_index,
+            violation.overlap_start,
+            violation.overlap_end,
+        ),
+    )
 
 
 def find_edge_violations(points: Sequence[Point]) -> list[EdgeViolation]:
@@ -131,7 +243,24 @@ def check_layout(layout: pya.Layout) -> list[dict[str, object]]:
         for layer_index in layout.layer_indices():
             info = layout.get_info(layer_index)
             polygon_index = 0
+            path_index = 0
             for shape in cell.shapes(layer_index):
+                if shape.is_path():
+                    path = shape.path
+                    points = [(point.x, point.y) for point in path.each_point()]
+                    violations = find_path_violations(points, path.width)
+                    if violations:
+                        findings.append(
+                            {
+                                "cell": cell.name,
+                                "layer": info.layer,
+                                "datatype": info.datatype,
+                                "path": path_index,
+                                "violations": violations,
+                            }
+                        )
+                    path_index += 1
+                    continue
                 if not shape.is_polygon():
                     continue
                 polygon = shape.polygon
@@ -155,19 +284,30 @@ def check_layout(layout: pya.Layout) -> list[dict[str, object]]:
 def format_finding(finding: dict[str, object]) -> str:
     violations = finding["violations"]
     assert isinstance(violations, list)
+    if "path" in finding:
+        location = f"path={finding['path']}"
+    else:
+        location = f"polygon={finding['polygon']}"
     details = []
     for edge_number, violation in enumerate(violations, start=1):
-        assert isinstance(violation, EdgeViolation)
+        assert isinstance(violation, (EdgeViolation, PathViolation))
         first, second = violation.first, violation.second
+        if isinstance(violation, PathViolation):
+            prefix = (
+                f"{violation.kind} segments={violation.first_index},"
+                f"{violation.second_index} width={violation.width}"
+            )
+        else:
+            prefix = "edge pair"
         details.append(
-            f"  edge pair {edge_number}: "
+            f"  {prefix} {edge_number}: "
             f"{first.start}->{first.end}, {second.start}->{second.end} "
             f"direction={first.direction} common={first.common} "
             f"overlap={violation.overlap_start}:{violation.overlap_end}"
         )
     return (
         f"layer={finding['layer']}/{finding['datatype']} "
-        f"polygon={finding['polygon']}\n" + "\n".join(details)
+        f"{location}\n" + "\n".join(details)
     )
 
 
@@ -194,7 +334,10 @@ def format_error_groups(findings: list[dict[str, object]]) -> list[str]:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Find overlapping same-direction edges in explicit GDS polygons."
+        description=(
+            "Find overlapping same-direction polygon edges and invalid "
+            "explicit GDS path overlaps."
+        )
     )
     parser.add_argument("gds", type=Path, help="Input GDS file")
     parser.add_argument(
@@ -215,7 +358,7 @@ def main() -> int:
     findings = check_layout(layout)
     report_path = args.report or args.gds.with_suffix(".collinear.txt")
     error_blocks = format_error_groups(findings)
-    summary = f"Found {len(findings)} polygon error(s)."
+    summary = f"Found {len(findings)} polygon/path error(s)."
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(
         "\n\n".join([*error_blocks, summary]) + "\n", encoding="utf-8"

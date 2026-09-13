@@ -329,9 +329,11 @@ python3 gds_merge.py ../project/ALL_GDSII_MDP.gds \
 ### Purpose
 
 Provide a standalone KLayout-based checker that detects explicit GDS polygons
-containing overlapping collinear edges having the same direction. The checker
-is intended to identify duplicated or internally overlapping polygon edges that
-may be invisible in a layout view but can cause downstream processing errors.
+containing overlapping collinear edges having the same direction and explicit
+GDS paths that double back or have an undersized flush at their first or last
+segment. The checker is intended to identify duplicated or internally
+overlapping geometry that may be invisible in a layout view but can cause
+downstream processing errors.
 
 The planned program is `check_collinear_edges.py`. It is independent of
 `run_klayout_drc.py` and is not part of the PDK DRC rule invocation.
@@ -344,7 +346,7 @@ The planned program is `check_collinear_edges.py`. It is independent of
 - Every cell in the GDS layout is checked.
 - Cell-instance transforms are not applied; polygons are checked in each cell's
   local coordinate system.
-- Only explicit `pya.Polygon` shapes are checked. Boxes, paths, text, PCell
+- Explicit `pya.Polygon` and `pya.Path` shapes are checked. Boxes, text, PCell
   instances, and geometry reached only through hierarchy traversal are ignored.
 - Polygon holes have no separate semantic treatment. The polygon's explicit
   edge sequence is analyzed as supplied by KLayout.
@@ -418,6 +420,72 @@ and edges from different polygons are not grouped together. The layer and
 datatype are part of the source identity for reporting even though the local
 polygon scan is performed independently.
 
+### Path checks
+
+For each explicit `pya.Path`, use its centerline point sequence and exact path
+width in database units. Path endpoint extensions, round ends, and corner
+styles are not inferred; only the stored centerline segments are analyzed.
+Before any path check, merge away every zero-length centerline segment by
+collapsing consecutive duplicate points. Repeat until no consecutive duplicate
+points remain. If this leaves fewer than two points, the path has no segments
+and produces no finding. The first and last segments, and all segment indices
+reported in findings, refer to this cleaned point sequence. This preprocessing
+eliminates zero-length path endpoints before double-back and flush checks.
+
+#### Double-back detection
+
+For every pair of non-adjacent centerline segments in the same path:
+
+1. Group the segments using the same canonical minimal `(dy, dx)` direction
+  pair and exact `common` projection used for polygon edges.
+2. Compare their transformed `along` intervals.
+3. Flag the path when two segments with opposite traversal directions have a
+  nonzero-length interval overlap, or when their parallel centerlines have a
+  nonzero-length along overlap and are separated by exactly one path width.
+
+   The exact-width comparison uses the canonical direction pair without
+   floating-point distance calculation. For direction `(direction_dy,
+   direction_dx)`, let `common_delta` be the absolute difference between the
+   two exact `common` projection values. The centerline separation is exactly
+   one path width when:
+
+   ```text
+   common_delta^2 == path_width^2 *
+       (direction_dx^2 + direction_dy^2)
+   ```
+
+   This catches paths whose drawn boundaries touch when they double back, as
+   in a path with parallel reverse segments spaced exactly one width apart.
+
+This detects a path that reverses along an already-used centerline. Endpoint-only
+contact is not a double-back. A pair of segments with the same traversal
+direction is handled by the polygon-style duplicate-edge check if applicable,
+but is not itself a reverse double-back finding. A reverse pair with parallel
+centerlines separated by more or less than one width is not an exact-width
+double-back finding.
+
+#### First/last-segment flush detection
+
+For the first and last centerline segments, check collinear segments in the
+same path that meet or overlap the endpoint segment on its flush boundary.
+The flush length is the nonzero overlap length of the centerline intervals,
+measured in database units. Flag the path when that flush length is strictly
+less than half the stored path width:
+
+```text
+0 < flush_length < path_width / 2
+```
+
+The comparison is exact using integer arithmetic: when `2 * flush_length <
+path_width`, the condition is true. A zero-length endpoint contact is ignored,
+and a flush length equal to or greater than half the path width is valid. The
+first and last segment are checked independently, and a path may produce both
+types of path findings.
+
+Path findings include the path index within the cell/layer shape collection,
+the segment indices, original centerline endpoints, path width, direction key,
+and overlap or flush interval.
+
 ### Violation output
 
 Each finding must report:
@@ -429,6 +497,9 @@ Each finding must report:
 - the canonical nominal angle or direction key;
 - the exact common-coordinate key; and
 - the nonzero overlap interval in transformed coordinates.
+
+Path findings additionally report the path index, path width, segment indices,
+and whether the finding is a `double-back` or `short-flush` condition.
 
 Output must be deterministic: cells, layers, polygons, and findings are sorted
 by stable source order and coordinate values before printing. A summary count
@@ -456,7 +527,16 @@ Unit tests are required for the edge grouping and scan-line logic, including:
 - arbitrary-angle collinear edges;
 - exact-coordinate grouping with no tolerance;
 - checking polygons in multiple cells independently; and
-- non-polygon shapes being ignored.
+- non-polygon shapes being ignored where appropriate;
+- paths with a non-adjacent reverse overlap, which must be reported;
+- paths with non-adjacent reverse segments separated by exactly one path width,
+  which must be reported;
+- paths with reverse parallel segments separated by a non-width distance,
+  which must not be reported by the exact-width check;
+- paths with endpoint flush lengths below half width, which must be reported;
+- paths with endpoint flush lengths equal to or above half width, which must
+  not be reported; and
+- zero-length path endpoint contacts, which must not be reported.
 
 The tests should exercise both the pure geometry functions and a small GDS
 fixture loaded through KLayout.
