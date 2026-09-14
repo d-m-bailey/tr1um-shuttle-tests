@@ -6,7 +6,8 @@ The expected end-to-end flow is:
 
 1. Copy submission GDS files into `gds/base`.
 2. Run drawing-layer DRC on the GDS files in `gds/base`.
-3. Manually update or correct the GDS files in `gds/fix`.
+3. Refresh saved library references from `gds/base` into `gds/fix`, then
+   make any additional manual corrections in `gds/fix`.
 4. Run drawing-layer DRC on the GDS files in `gds/fix`.
 5. Convert the fixed GDS files from `gds/fix` to mask-data GDS files in
   `gds/mdp`.
@@ -159,6 +160,428 @@ python3 run_klayout_drc.py \
   --gds-dir /path/to/project/gds/base
 python3 run_klayout_drc.py --summary /tmp/drc-summary.json
 ```
+
+## Refresh GDS library references
+
+### Purpose and runtime
+
+`update_gds_libraries.py` refreshes selected library-backed cells from
+`gds/base` into `gds/fix`, reports every replacement and unresolved reference,
+identifies library candidates for non-library cells, and computes geometric
+before/after XOR reports.
+
+Use KLayout's Python APIs without requiring the GUI. Preserve the original
+embedded geometry and saved library identity before any library resolution can
+modify the input layout in memory. Automatic resolution on initial read must
+not bypass the replacement policy or corrupt the before snapshot.
+
+### Inputs and explicit replacement policy
+
+- `--input-dir` defaults to `./gds/base`; `--output-dir` defaults to `./gds/fix`.
+  Process regular `.gds` files, case-insensitively, in filename order without
+  descending into subdirectories.
+- `--pdk-root` selects the current PDK checkout, defaulting to `PDK_ROOT`.
+  One is required. Load the PDK's
+  `libs.tech/klayout/tech/pymacros/TR-1um_libraries.lym` as trusted local code
+  to discover current libraries and PCells for technology `TR-1um`.
+- Repeatable `--library NAME=GDS_PATH` registers an additional static library
+  under its actual name. Duplicate registration names are errors; this option
+  must not silently replace or alias an already registered library.
+- By default, refresh a saved static library reference only from a current library
+  of exactly the same name and its exactly matching original library cell
+  name. Use saved identity rather than a potentially renamed local proxy cell.
+- Repeatable `--replace-library 'OLD->NEW'` explicitly authorizes replacing
+  static references to `OLD` with cells from `NEW`. PCells require separate
+  per-cell authorization below, even when a library mapping exists. Example:
+  `--replace-library 'LIB->TR-1um_frame'`. No implicit `LIB` alias is created.
+  A mapping takes precedence over same-name resolution for that source library.
+  Mappings apply once, not transitively. Reject malformed mappings, conflicting
+  destinations for one source, and destinations absent from the current catalog.
+- A cross-library mapping retains the original library cell name. If that
+  destination cell is absent, preserve the embedded source cell and report it
+  unresolved; do not fall back to another library or cell name.
+- A library is **defunct/unavailable** when its saved name is absent from the
+  loaded catalog for the selected technology. This describes availability in
+  this run, not proof that the library no longer exists elsewhere. Report it
+  even if an explicit mapping successfully replaces its references.
+- Report **non-matching references** when a library exists but the requested
+  cell/declaration is missing or incompatible, or when a same-name cell exists
+  only in a differently named library without an authorized mapping. Group
+  records by original library and list every corresponding local cell, saved
+  cell name, candidate destination, action, and reason. These classifications
+  may overlap; do not double-count their cells in totals.
+- Unresolved references are warnings, not a reason to substitute guessed data.
+  If no embedded geometry is available to preserve an unresolved reference,
+  fail that file instead of claiming a complete output.
+
+### PCells: preserve by default, opt in individually
+
+Do not regenerate or replace any original PCell by default, including PCells
+whose saved library name matches an installed library and PCells with no saved
+library. Preserve their embedded geometry. `--replace-library`,
+`--replace-non-library`, and `--replace-cell` do not authorize PCell replacement.
+A parent-library refresh may introduce PCell variants using the parameters
+specified by the refreshed parent. This does not authorize modifying unrelated
+existing PCell instances. Match variants by original library, normalized base
+PCell declaration name, and the complete parameter set, not generated suffixes:
+
+- Reuse an existing variant when all three match, regardless of `$<number>`.
+- If parameters differ, instantiate a separate variant from the parent's base
+  declaration and parameter set. Give it a collision-free local name and direct
+  the refreshed parent's instances to it. Unrelated instances retain their
+  original definitions and parameters.
+- Do not count suffix differences, reuse, or new parameter variants as base-PCell
+  updates. Continue to report actual parent-cell changes and geometric XOR.
+- Summarize created/reused dependency variants by library and base name, without
+  suffixed detail rows, in `pcell_dependency_variants`. Report PCell variant
+  definition additions/removals separately as counts, not as base-cell updates.
+- Where a parent contains only embedded generated geometry with no recoverable
+  parameters, do not invent parameters or reuse a variant based on its suffix.
+  Import that embedded definition separately and identify it as created from
+  embedded data in the summary (`embedded_without_parameters`, a subset of
+  created variants). No declaration regeneration is claimed in this case.
+- Direct replacement of an existing PCell still requires `--replace-pcell`.
+  Unreferenced old dependencies may be removed when their parent is refreshed;
+  original usage counts describe the input and are not output-inventory counts.
+
+- Recognize generated PCell cells even when saved metadata labels them as
+  static library cells or omits their identity: match the normalized saved or
+  local base name against registered PCell declarations. A numeric suffix alone
+  is not sufficient evidence. Preserve these recognized cells and exclude them
+  from static replacement and non-library candidate detail lists. Without saved
+  parameters, explicit replacement remains unresolved rather than guessing them.
+  Preserve any saved library identity; use `none` when no library was saved.
+- Include the deduplicated base names in each library's PCell usage summary
+  (`base_cells` in JSON), without individual suffixed variant rows. This summary
+  is the exception to suppressing unselected declaration names in detailed lists.
+- A generated PCell local name may end in `$` followed by digits, such as
+  `via_1$3`. Normalize PCell names by removing trailing `$<digits>` suffixes
+  (repeatedly if nested suffixes occur); preserve other dollar signs and digits
+  belonging to the base name. Thus `via_1`, `via_1$3`, and `via_1$12` share
+  the base name `via_1`; the `1` in `via_1` is not removed. Prefer the saved
+  declaration identity when available, applying the same normalization.
+- Repeatable `--replace-pcell 'FILE.gds:BASE_PCELL->LIBRARY/DECLARATION'`
+  explicitly selects a PCell base name in one input file and its destination
+  base declaration. Ignore trailing `$<digits>` suffixes on the source selector
+  and source PCell names when matching. A selector for `via_1` or `via_1$3`
+  therefore selects all variants of that base in the specified file. Use the
+  exact input basename; no wildcards or selection of every PCell in a library.
+- Replacement geometry must be generated from the destination's registered
+  PCell base declaration, using each source variant's own saved parameters.
+  Never copy geometry from an already generated PCell instantiation as the
+  replacement source. The destination must name a registered base declaration;
+  reject a generated variant such as `LIBRARY/via_1$3` as a destination instead
+  of using its geometry. A plain static cell with the same name is not a PCell
+  replacement source.
+- The source may have a different saved library name, a defunct library, or no
+  library. This option explicitly authorizes the selected cross-library change
+  without requiring a separate library mapping. Reject conflicting selections
+  after base-name normalization, non-PCell sources, and missing destination declarations. Report unused
+  selections when the specified file or cell is absent.
+- Retain the selected source variant's saved parameters. Regenerate only if the selected
+  destination declaration can accept and reproduce them. Missing parameters,
+  incompatibility, or failed generation preserve the embedded definition and
+  produce an unresolved record for that explicitly selected source variant.
+- For unselected PCells, omit individual local cell names, declaration names,
+  parameter values, candidate matches, and per-cell warnings from both report
+  formats and console output. Also omit these details from catalog listings,
+  replacement tables, dependency listings, and unavailable/non-matching tables.
+  Detailed reporting is permitted only for explicitly selected PCells.
+- Instead, include a **PCell usage by library** table for each file and for the
+  whole run. Group by the original saved library name, using `none` when there
+  is no saved library (`null` in JSON). Count distinct original PCell
+  base names per original library, not generated variants or placed instances.
+  For example, `via_1`, `via_1$3`, and `via_1$12` in one file contribute one
+  used base PCell to their library group. Count the same base name in different
+  libraries separately. Include counts for used, selected, fully replaced,
+  partially replaced, preserved, and unresolved selected base PCells.
+  A base is fully replaced only if every selected source variant succeeds;
+  partially replaced means some succeed and some are preserved. Preserved
+  means no variants were replaced, including unselected bases.
+  `used = fully replaced + partially replaced + preserved`. Unresolved selected
+  counts bases with at least one unresolved selected variant, not variant rows.
+  Run usage totals sum these per-file base counts; repeated suffix variants
+  never inflate usage counts. General cell-change/replacement totals elsewhere
+  still count actual local cell definitions and must be labeled separately.
+- Include library availability in the usage summary: `true` or `false` for a
+  named library and `n/a` (`null` in JSON) for `none`. Do not treat an unselected
+  PCell base as an unresolved replacement merely because its library is unavailable.
+  The absence of a saved library is not an unavailable-library warning.
+
+### Non-library cells
+
+Inspect every original non-library cell, including top cells, against the
+current static library cell catalog using an exact cell-name match. Report all
+candidates as `LIBRARY/CELL`, whether replacement is enabled or not. A name
+match is a candidate, not evidence of geometric equivalence. Do not infer
+PCell parameters from plain geometry. Cells known from saved metadata to be
+unresolved library references are not classified as non-library cells. PCells
+with no library are also excluded; handle them under the PCell policy above.
+
+- Default: report candidates and preserve non-library cells.
+- `--replace-non-library` enables replacement when there is exactly one
+  matching static library cell. Ambiguous matches remain unchanged and are
+  reported with all candidates.
+- Repeatable `--replace-cell 'LOCAL_CELL->LIBRARY/CELL'` explicitly selects a
+  target for a non-library cell, permits a different destination cell name,
+  and resolves ambiguous matches. It authorizes that replacement without
+  requiring `--replace-non-library`. It applies to matching original local
+  names in each input file; list each affected file in the report. Reject
+  conflicting selections and missing destinations. Report unused selections.
+- An explicit cell selection takes precedence over automatic unique matching.
+  Imported cells are not reconsidered as new replacement candidates.
+
+### Output geometry and change accounting
+
+Preserve input files and output basenames. Create the output directory if
+needed; reject identical input/output directories and output aliases of input
+files. Existing output GDS and generated reports may be replaced. Rerunning
+can overwrite manual corrections in `gds/fix`.
+
+Preserve top-cell names, instance placement, transformations, arrays, database
+units, and unaffected design data. Replacements adopt the destination cell's
+contents and dependencies while retaining the original local cell identity
+where possible. Resolve dependency-name collisions without overwriting
+unrelated user cells. Report any imported or renamed dependency cells and
+ensure all affected instances refer to the intended definitions.
+
+Save GDS2 with `write_context_info = False`. The output contains embedded
+geometry and ordinary cells, without library/PCell context information. A
+subsequent run on these outputs cannot recover original library identity;
+use original submissions in `gds/base` for repeatable refreshes.
+
+Distinguish replacement actions from actual changes:
+
+- `replaced`: a source cell was refreshed or explicitly substituted, even if
+  its resulting data equals the original.
+- `modified`: persisted cell data changed, including shapes, text, properties,
+  or instances. Compare cell definitions after normalizing away library context
+  metadata; context removal alone does not mark every cell modified.
+- List every modified original cell and every added/removed cell, including
+  dependent cells, subject to the PCell detail restrictions above. Report cells
+  with changed local definitions separately from
+  ancestor cells whose effective geometry changes only through descendants.
+- Record source/target library identity, source/target cell name, selection
+  reason, action, and modification status for every replacement. Count cells
+  once per file; instance multiplicity is not a replacement count.
+
+### Before/after XOR without library resolution
+
+For each successfully written `<base>.gds`, write `<base>_xor.lyrdb` in the
+output directory. Reload the original and saved output with library resolution
+and PCell regeneration disabled, using the geometry embedded in each file.
+Perform this in an isolated context that cannot access registered libraries;
+merely disabling context writing on the output is not sufficient.
+
+For each top-cell name in the union of before/after top cells, recursively
+collect geometry with instance transforms and arrays applied. Compute the
+symmetric difference per layer/datatype on a common exact coordinate grid
+using KLayout's built-in `pya.Region` XOR operator (`before_region ^
+after_region`). Do not implement a custom geometric XOR algorithm.
+Convert polygons, boxes, and path outlines to KLayout regions; merge each side
+before XOR so different polygon fracturing does not create false differences.
+An absent top cell is compared with an empty region. Ignore KLayout context
+metadata cells. Do not silently round coordinates; fail with a clear reason if
+an exact common grid cannot be represented.
+
+Write one marker per connected XOR polygon (including its holes), associated
+with the top cell and a layer/datatype category. Marker coordinates are in
+microns in that top cell's coordinate system. Write a valid empty `.lyrdb` when
+there are no differences. Reports include XOR marker counts and area in square
+microns per top cell/layer and per file. Summed areas across different layers
+or top cells are diagnostic sums, not unique physical chip area. XOR differences
+are expected for successful updates and do not by themselves fail the run.
+Text and property changes are included in cell-change accounting but excluded
+from geometric XOR.
+
+### JSON and Markdown replacement reports
+
+Write `library_replace_report.json` and `library_replace_report.md` in the
+output directory. Both represent the same run and information. Use a versioned
+JSON schema (`schema_version: 2`) with run configuration, current library
+catalog/source paths, applied mappings, per-file records, and a final summary.
+The Markdown version presents per-file results first and overall totals last.
+Use deterministic filename, library, cell, and layer ordering. PCell
+reporting follows the base-name selection and detail restrictions above.
+
+For unavailable-library warnings, emit at most one warning per original
+library per file, rather than one warning per cell. Use this exact form:
+`Warning: Original library unavailable <library_name>; no authorized destination.`
+Emit it only when applicable references have no authorized destination. Keep
+the individual static-cell or explicitly selected PCell records in the grouped
+issue table, not duplicated in warnings. Unselected PCells appear only in the
+usage summary and do not generate this warning. Console and Markdown use the
+singular `Warning:` prefix; JSON stores the same deduplicated message.
+
+In unavailable/non-matching tables, use the column **Available**, with `false`
+when the original library is unavailable and `true` when it exists. The JSON
+field is `available` with the same meaning, replacing `unavailable`; use
+`schema_version: 2` for the revised report schema. Availability always describes
+the original library, even if an explicit mapping points to an available target.
+
+Each file record contains:
+
+- input/output paths, completion status, warnings, and errors;
+- all replacement actions and all modified, added, removed, and indirectly
+  affected cells, with original and destination identities where applicable;
+- defunct/unavailable libraries and non-matching references grouped by library,
+  with the corresponding cells, candidates, outcomes, and reasons;
+- every non-library cell with matching candidates and its selected action;
+- PCell usage by original library, with details only for explicitly selected
+  PCells as specified above;
+- unchanged replacement counts and unresolved-reference counts;
+- XOR report path, marker count, area, and breakdown by top cell/layer.
+
+Totals include files processed/succeeded/failed, original cells examined,
+replacements, modified/added/removed/indirectly affected cells, replacements
+with unchanged data, unresolved reference cells, non-library cells with
+candidates and those replaced, distinct unavailable libraries, XOR markers,
+and summed XOR area. Define cell totals as sums of unique cells within each
+file; the same cell name in two files counts twice. Unavailable-library totals
+are distinct names across the run. Empty input produces both reports with zero
+totals. Per-file and overall counts must reconcile. Include the aggregate PCell
+usage-by-library table and PCell totals. Unselected PCells contribute to original
+cells examined and usage counts, but not replacement or unresolved-reference
+counts. Include unavailable named libraries from the PCell usage summary in the
+distinct unavailable-library total; exclude the `none` group.
+
+Stage each file's output GDS and XOR report before publishing that pair.
+Record file-level failures, continue with independent files, and write both
+run reports including failures; exit nonzero if any file failed. Preflight
+configuration/catalog errors stop before processing. Failed files must not
+publish a new partial pair; explicitly distinguish any pre-existing outputs
+from successful outputs of this run.
+
+### Example commands
+
+```sh
+# Same-name library refresh only; report plain-cell candidates.
+.venv/bin/python update_gds_libraries.py --pdk-root /Users/kanobailey/TR-1um-prod
+
+# Explicitly migrate legacy frame references and replace unique plain-cell matches.
+.venv/bin/python update_gds_libraries.py \
+  --pdk-root /Users/kanobailey/TR-1um-prod \
+  --replace-library 'LIB->TR-1um_frame' \
+  --replace-non-library
+
+# Select a specific destination for a plain cell.
+.venv/bin/python update_gds_libraries.py \
+  --pdk-root /Users/kanobailey/TR-1um-prod \
+  --replace-cell 'LOCAL_FRAME->TR-1um_frame/OSS_FRAME'
+
+# Regenerate all variants of this PCell base; preserve other PCell bases.
+.venv/bin/python update_gds_libraries.py \
+  --pdk-root /Users/kanobailey/TR-1um-prod \
+  --replace-pcell 'example.gds:via_1->TR-1um/via_1'
+```
+
+### Sample Markdown report
+
+The following is illustrative, not measured output. The JSON report contains
+the same records and counts as structured data.
+
+```markdown
+# Library replacement report
+
+## example.gds — succeeded
+
+Output: example.gds (without context information)
+Original cells examined: 9
+Explicit library mapping: LIB -> TR-1um_frame
+
+Warning: Original library unavailable OLD_IO; no authorized destination.
+
+### Replacement actions
+
+| Local cell | Original library/cell | Destination | Reason | Data modified |
+| --- | --- | --- | --- | --- |
+| OSS_FRAME | LIB/OSS_FRAME | TR-1um_frame/OSS_FRAME | Explicit mapping | Yes |
+| PAD | TR-1um_frame/PAD | TR-1um_frame/PAD | Same library name | No |
+
+### Modified cells
+
+| Cell | Change |
+| --- | --- |
+| OSS_FRAME | Local geometry changed by replacement |
+
+Added cells: none. Removed cells: none.
+Indirectly affected cells: TOP (descendant geometry changed).
+
+### Defunct/unavailable and non-matching libraries
+
+| Original library | Available | Local cell | Saved cell | Classification | Outcome |
+| --- | --- | --- | --- | --- | --- |
+| LIB | false | OSS_FRAME | OSS_FRAME | Unavailable original library | Replaced by explicit mapping |
+| OLD_IO | false | IO | IO | Unavailable; candidate NEW_IO/IO | Preserved; no authorized mapping |
+
+### Non-library candidates
+
+| Local cell | Candidate | Action |
+| --- | --- | --- |
+| LOGO | TR-1um_Characters2/LOGO | Preserved; replacement disabled |
+
+### PCell usage by library
+
+| Original library | Available | Base cells | Used bases | Selected bases | Fully replaced | Partially replaced | Preserved | Unresolved selected |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| TR-1um | true | res_poly, via_1 | 2 | 0 | 0 | 0 | 2 | 0 |
+| none | n/a | cont_g | 1 | 0 | 0 | 0 | 1 | 0 |
+
+### Geometric XOR
+
+Report: example_xor.lyrdb
+
+| Top cell | Layer/datatype | Markers | Area (um²) |
+| --- | --- | ---: | ---: |
+| TOP | 13/0 | 2 | 8.0 |
+
+## Total summary
+
+| Metric | Count |
+| --- | ---: |
+| Files processed / succeeded / failed | 1 / 1 / 0 |
+| Original cells examined | 9 |
+| Replaced cells | 2 |
+| Modified / added / removed cells | 1 / 0 / 0 |
+| Indirectly affected cells | 1 |
+| Replacements with unchanged data | 1 |
+| Unresolved reference cells | 1 |
+| Non-library cells with candidates / replaced | 1 / 0 |
+| Distinct unavailable original libraries | 2 |
+| PCell bases used / selected / fully replaced / partially replaced / preserved | 3 / 0 / 0 / 0 / 3 |
+| Unresolved selected PCell bases | 0 |
+| XOR markers | 2 |
+| Summed XOR area (um²) | 8.0 |
+
+### Overall PCell usage by library
+
+| Original library | Available | Base cells | Used bases | Selected bases | Fully replaced | Partially replaced | Preserved | Unresolved selected |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| TR-1um | true | res_poly, via_1 | 2 | 0 | 0 | 0 | 2 | 0 |
+| none | n/a | cont_g | 1 | 0 | 0 | 0 | 1 | 0 |
+
+```
+
+### Validation requirements
+
+Tests must cover same-name refresh, prohibited implicit cross-library refresh,
+explicit mappings from available and defunct libraries, missing destination
+cells, PCell preservation by default (including libraryless PCells), parent refreshes
+that reuse equal-parameter variants despite suffix differences or create new
+variants for changed parameters while preserving unrelated instances, PCell base-name opt-in and compatibility, suffix-normalized matching and
+base-name usage counts, generation from declarations rather than generated
+variants, preservation of each variant's parameters, partial replacement counts, suppression of unselected
+PCell details in both formats and console output, reconciled usage summaries,
+deduplicated unavailable-library warnings, `available` field/column semantics,
+unique/ambiguous plain-cell candidates and explicit
+selection, dependency collisions, instance transforms/arrays, unchanged
+replacements, and complete change accounting. Verify input preservation,
+context-free outputs, report parity/totals, empty inputs, and failure handling.
+XOR tests must demonstrate that old embedded geometry remains the before
+snapshot despite loaded newer libraries, that equivalent polygon fracturing
+produces no differences, and that actual changes produce correctly positioned
+markers and areas on the correct layer. Include hierarchy, paths, multiple
+top cells, and database-unit conversion.
 
 ## GDS-to-MDP mask data conversion
 
