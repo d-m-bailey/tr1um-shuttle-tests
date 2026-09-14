@@ -30,8 +30,53 @@ def summarize_report(report_path: Path) -> dict[str, object]:
     }
 
 
+def format_markdown_summary(summary: dict) -> str:
+    """Render per-chip counts and rule breakdowns followed by aggregate totals."""
+    def escape(value: str) -> str:
+        return (value.replace("&", "&amp;").replace("<", "&lt;")
+                .replace(">", "&gt;").replace("\\", "&#92;")
+                .replace("|", "&#124;").replace("`", "&#96;")
+                .replace("*", "&#42;").replace("_", "&#95;")
+                .replace("\r", " ").replace("\n", " "))
+
+    reports = summary["reports"]
+    lines = ["# DRC summary", "", "## Errors by chip", "",
+             "| Chip (GDS file) | Errors | Rules with errors |",
+             "| --- | ---: | ---: |"]
+    totals = Counter()
+    affected = 0
+    for chip, result in sorted(reports.items()):
+        lines.append(f"| {escape(chip)} | {result['violations']} | {len(result['rules'])} |")
+        totals.update(result["rules"])
+        affected += result["violations"] > 0
+    if not reports:
+        lines.extend(["", "No chips were checked."])
+    for chip, result in sorted(reports.items()):
+        lines.extend(["", f"### {escape(chip)}", ""])
+        if not result["violations"]:
+            lines.append("No DRC errors.")
+            continue
+        lines.extend([f"Total errors: **{result['violations']}**", "",
+                      "| Rule | Errors |", "| --- | ---: |"])
+        for rule, count in sorted(result["rules"].items()):
+            lines.append(f"| {escape(rule)} | {count} |")
+    lines.extend(["", "## Total summary", "",
+                  "| Metric | Count |", "| --- | ---: |",
+                  f"| Chips checked | {len(reports)} |",
+                  f"| Chips with errors | {affected} |",
+                  f"| Chips without errors | {len(reports) - affected} |",
+                  f"| Total errors | {sum(r['violations'] for r in reports.values())} |",
+                  f"| Rules with errors | {len(totals)} |"])
+    if totals:
+        lines.extend(["", "### Errors by rule across all chips", "",
+                      "| Rule | Errors |", "| --- | ---: |"])
+        for rule, count in sorted(totals.items()):
+            lines.append(f"| {escape(rule)} | {count} |")
+    return "\n".join(lines) + "\n"
+
+
 def write_summary(summary_path: Path, reports: list[Path]) -> None:
-    """Write a JSON summary keyed by GDS filename."""
+    """Write JSON and Markdown summaries keyed by GDS filename."""
     summary = {
         "reports": {
             report.with_suffix(".gds").name: summarize_report(report)
@@ -42,6 +87,11 @@ def write_summary(summary_path: Path, reports: list[Path]) -> None:
         json.dumps(summary, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
+    markdown_path = summary_path.with_suffix(".md")
+    if markdown_path == summary_path:
+        markdown_path = summary_path.with_name(summary_path.name + ".md")
+    markdown_path.write_text(format_markdown_summary(summary), encoding="utf-8")
+    print(f"Wrote Markdown DRC summary: {markdown_path}")
 
 
 def run_drc(
@@ -118,7 +168,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--summary",
         type=Path,
-        help=f"Summary JSON path (default: GDS_DIR/{DEFAULT_SUMMARY_NAME})",
+        help=f"Summary JSON path (default: GDS_DIR/{DEFAULT_SUMMARY_NAME}); also writes a sibling .md summary",
     )
     return parser.parse_args()
 

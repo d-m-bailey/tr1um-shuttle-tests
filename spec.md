@@ -131,14 +131,23 @@ database beside the input file in `.lyrdb` format.
 - The summary contains one entry per GDS filename. Each entry includes the
   report filename, total violation count, and a mapping of rule category names
   to violation counts.
-- The summary is not written when a KLayout invocation fails.
+- A human-readable Markdown summary is also written alongside the JSON,
+  replacing its suffix with `.md` (default: `<gds-dir>/drc_summary.md`). If
+  the JSON destination already ends in `.md`, append `.md` to avoid overwriting it.
+- The Markdown report lists each chip by GDS filename with its error count
+  and number of rules with errors, followed by per-chip rule counts. Chips
+  with zero errors are explicitly included. A final total summary shows chips
+  checked, chips with and without errors, total errors, number of rules with
+  errors, and error counts per rule across all chips. Chips and rules are
+  sorted by name. An empty input set produces a report with zero totals.
+- Neither summary is written when a KLayout invocation fails.
 - A KLayout failure stops the run and propagates a non-zero failure.
 - Missing input directories or rule files fail before KLayout is invoked.
 
 ### Exit behavior
 
 - A successful run prints one line per GDS file and a final processed count.
-- A successful run prints the summary path.
+- A successful run prints both summary paths.
 - The callable `run_drc` returns the number of processed GDS files.
 
 ### CLI examples
@@ -612,7 +621,9 @@ and save the resulting reports and summary in `gds/mdp`.
 - Reports are written directly into `gds/mdp`; existing reports may be
   replaced.
 - After all DRC runs succeed, the runner writes a JSON summary to
-  `gds/mdp/drc_summary.json`.
+  `gds/mdp/drc_summary.json` and a human-readable summary to
+  `gds/mdp/drc_summary.md`, using the same per-chip and total summary format
+  as the drawing-layer DRC runner.
 - A KLayout failure stops the run, prevents the summary from being written,
   and propagates a non-zero failure.
 
