@@ -2,6 +2,7 @@ import sys
 from pathlib import Path
 
 import klayout.db as pya
+import klayout.rdb as rdb
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
@@ -10,7 +11,34 @@ from check_collinear_edges import (
     clean_path_points,
     find_edge_violations,
     find_path_violations,
+    write_lyrdb,
 )
+
+
+def test_lyrdb_round_trip_preserves_cells_markers_and_micron_coordinates(tmp_path):
+    layout = pya.Layout()
+    layout.dbu = 0.002
+    layout.create_cell("TOP")
+    findings = [
+        {"cell": "TOP", "layer": 13, "datatype": 0, "path": 0,
+         "violations": find_path_violations(
+             [(0, 0), (100, 0), (100, 40), (20, 40)], 40)},
+        {"cell": "TOP", "layer": 177, "datatype": 0, "polygon": 0,
+         "violations": find_edge_violations(
+             [(0, 0), (10, 0), (10, 5), (5, 5), (15, 0), (15, 5), (0, 5)])},
+    ]
+    path = tmp_path / "checks.lyrdb"
+    write_lyrdb(layout, findings, path)
+    report = rdb.ReportDatabase()
+    report.load(str(path))
+    assert report.num_items() == 2
+    assert report.top_cell_name == "TOP"
+    assert [cell.name() for cell in report.each_cell()] == ["TOP"]
+    item = next(report.each_item())
+    values = list(item.each_value())
+    edges = [value.edge() for value in values if value.is_edge()]
+    assert edges == [pya.DEdge(0, 0, 0.2, 0), pya.DEdge(0.2, 0.08, 0.04, 0.08)]
+    assert any(value.is_string() and "double-back-width" in value.string() for value in values)
 
 
 def test_same_direction_overlap_is_reported():

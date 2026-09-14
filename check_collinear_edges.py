@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 import klayout.db as pya
+import klayout.rdb as rdb
 
 
 Point = tuple[int, int]
@@ -332,6 +333,34 @@ def format_error_groups(findings: list[dict[str, object]]) -> list[str]:
     return blocks
 
 
+def write_lyrdb(layout: pya.Layout, findings: list[dict[str, object]], path: Path) -> None:
+    """Write one marker per finding, with edges in cell-local micron coordinates."""
+    report = rdb.ReportDatabase("Collinear polygon/path checks")
+    tops = layout.top_cells()
+    if len(tops) == 1:
+        report.top_cell_name = tops[0].name
+    cells = {}
+    categories = {}
+    for finding in findings:
+        name = str(finding["cell"])
+        if name not in cells:
+            cells[name] = report.create_cell(name)
+        kind = "Path overlaps" if "path" in finding else "Polygon overlaps"
+        category = f"{kind} layer {finding['layer']}/{finding['datatype']}"
+        if category not in categories:
+            categories[category] = report.create_category(category)
+        item = report.create_item(cells[name].rdb_id(), categories[category].rdb_id())
+        item.add_value(format_finding(finding))
+        for violation in finding["violations"]:
+            for edge in (violation.first, violation.second):
+                item.add_value(pya.DEdge(
+                    pya.DPoint(edge.start[0] * layout.dbu, edge.start[1] * layout.dbu),
+                    pya.DPoint(edge.end[0] * layout.dbu, edge.end[1] * layout.dbu),
+                ))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    report.save(str(path))
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -344,6 +373,10 @@ def parse_args() -> argparse.Namespace:
         "--report",
         type=Path,
         help="Report path (default: beside the input GDS with .collinear.txt suffix)",
+    )
+    parser.add_argument(
+        "--lyrdb", type=Path,
+        help="KLayout report path (default: beside input with .collinear.lyrdb suffix)",
     )
     return parser.parse_args()
 
@@ -363,10 +396,13 @@ def main() -> int:
     report_path.write_text(
         "\n\n".join([*error_blocks, summary]) + "\n", encoding="utf-8"
     )
+    lyrdb_path = args.lyrdb or args.gds.with_suffix(".collinear.lyrdb")
+    write_lyrdb(layout, findings, lyrdb_path)
     if error_blocks:
         print("\n\n".join(error_blocks))
     print(summary)
     print(f"Wrote report: {report_path}")
+    print(f"Wrote KLayout report: {lyrdb_path}")
     return 1 if findings else 0
 
 

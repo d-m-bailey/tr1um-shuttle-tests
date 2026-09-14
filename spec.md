@@ -335,13 +335,14 @@ segment. The checker is intended to identify duplicated or internally
 overlapping geometry that may be invisible in a layout view but can cause
 downstream processing errors.
 
-The planned program is `check_collinear_edges.py`. It is independent of
+The program is `check_collinear_edges.py`. It is independent of
 `run_klayout_drc.py` and is not part of the PDK DRC rule invocation.
 
 ### Runtime and inputs
 
 - Python 3.10 or newer.
-- KLayout's Python API via `import klayout.db as pya`.
+- KLayout's Python API via `import klayout.db as pya` and `klayout.rdb` for
+  report database output.
 - The input is one readable GDS file supplied as a positional argument.
 - Every cell in the GDS layout is checked.
 - Cell-instance transforms are not applied; polygons are checked in each cell's
@@ -499,11 +500,51 @@ Each finding must report:
 - the nonzero overlap interval in transformed coordinates.
 
 Path findings additionally report the path index, path width, segment indices,
-and whether the finding is a `double-back` or `short-flush` condition.
+and whether the finding is a `double-back`, `double-back-width`, or `short-flush`
+condition.
 
 Output must be deterministic: cells, layers, polygons, and findings are sorted
 by stable source order and coordinate values before printing. A summary count
 must be printed after all findings.
+
+### Report files and command line
+
+Every run writes both a text report and a KLayout XML report database beside
+the input GDS by default. Replace the input's `.gds` suffix with
+`.collinear.txt` and `.collinear.lyrdb`, respectively. `--report PATH`
+overrides the text report destination; `--lyrdb PATH` independently overrides
+the KLayout report destination. Parent directories are created as needed and
+existing reports at those paths are replaced. Both reports are written even
+when there are no findings. The console prints the findings, summary count,
+and both output paths.
+
+The text report groups errors by source cell and numbers errors within each
+cell. Each offending polygon or path counts as one error, even when it has
+multiple violating edge or segment pairs.
+
+The `.lyrdb` report contains one item per offending polygon or path, matching
+the text report's error count. Each item:
+
+- belongs to the original source cell by name;
+- uses a category named `Polygon overlaps layer L/D` or
+  `Path overlaps layer L/D`, where `L/D` is the layer/datatype;
+- includes the same diagnostic text as the text report; and
+- contains both full edges from every violating pair as geometric markers.
+  For paths, these are centerline segments.
+
+Marker coordinates are cell-local coordinates converted from integer database
+units to microns using `layout.dbu`. Instance transforms are not applied and
+hierarchy references are not added to the report. When the layout has exactly
+one top cell, its name is recorded as the report's top cell name.
+
+Example:
+
+```sh
+.venv/bin/python check_collinear_edges.py ../project/ALL_GDSII_MDP.202609-DR3.gds
+```
+
+This writes `ALL_GDSII_MDP.202609-DR3.collinear.txt` and
+`ALL_GDSII_MDP.202609-DR3.collinear.lyrdb` in `../project`.
 
 ### Exit behavior
 
@@ -536,7 +577,10 @@ Unit tests are required for the edge grouping and scan-line logic, including:
 - paths with endpoint flush lengths below half width, which must be reported;
 - paths with endpoint flush lengths equal to or above half width, which must
   not be reported; and
-- zero-length path endpoint contacts, which must not be reported.
+- zero-length path endpoint contacts, which must not be reported; and
+- saving and reloading a `.lyrdb` report through KLayout, preserving marker
+  counts, source cell and top-cell names, diagnostic text, and edge coordinates
+  scaled to microns with a non-default database unit.
 
 The tests should exercise both the pure geometry functions and a small GDS
 fixture loaded through KLayout.
