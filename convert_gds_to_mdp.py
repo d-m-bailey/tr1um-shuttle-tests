@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from input_selection import add_input_arguments, selected_input, gds_inputs, protect_inputs, aliases
+
 import argparse
 import os
 from pathlib import Path
@@ -39,26 +41,21 @@ def convert_gds_files(
     converter: Path | None = None,
     rule: Path | None = None,
 ) -> int:
-    """Convert every GDS file in input_dir and return the number processed."""
+    """Convert a GDS file or directory and return the number processed."""
     input_dir = input_dir.resolve()
     output_dir = output_dir.resolve()
     converter = (converter or pdk_path(CONVERTER_RELATIVE_PATH)).resolve()
     rule = (rule or pdk_path(RULE_RELATIVE_PATH)).resolve()
 
-    if not input_dir.is_dir():
-        raise FileNotFoundError(f"Input GDS directory not found: {input_dir}")
+    gds_files = gds_inputs(input_dir)
     if not converter.is_file():
         raise FileNotFoundError(f"MDP converter not found: {converter}")
     if not rule.is_file():
         raise FileNotFoundError(f"MDP rule file not found: {rule}")
 
-    gds_files = sorted(
-        path
-        for path in input_dir.iterdir()
-        if path.is_file() and path.suffix.lower() == ".gds"
-    )
     conversions = [(gds_path, converted_path(gds_path, output_dir)) for gds_path in gds_files]
 
+    protect_inputs([out for _, out in conversions], gds_files)
     output_dir.mkdir(parents=True, exist_ok=True)
     for input_gds, output_gds in conversions:
         top = input_gds.stem
@@ -82,12 +79,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Convert GDS files from gds/fix to MDP files in gds/mdp."
     )
-    parser.add_argument(
-        "--input-dir",
-        type=Path,
-        default=DEFAULT_INPUT_DIR,
-        help="Directory containing input GDS files (default: ./gds/fix)",
-    )
+    add_input_arguments(parser, legacy=('--input-dir',))
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -104,7 +96,9 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         help="MDP rule path (default: $PDK_ROOT/libs.tech/klayout/tech/drc/run_mdp.drc)",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    args.input_dir = selected_input(parser, args, DEFAULT_INPUT_DIR)
+    return args
 
 
 def main() -> None:

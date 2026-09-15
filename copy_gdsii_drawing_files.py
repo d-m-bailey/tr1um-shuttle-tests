@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from input_selection import add_input_arguments, selected_input, gds_inputs, protect_inputs, aliases
+
 import argparse
 import json
 import shutil
@@ -30,13 +32,23 @@ def drawing_file_names(value: Any, manifest_path: Path) -> list[str]:
 
 
 def copy_drawing_files(project_root: Path, destination: Path | None = None) -> int:
-    """Copy all manifest-referenced drawing files and return the copy count."""
-    project_root = project_root.resolve()
+    """Copy a project tree, one manifest, or one GDS; return the copy count."""
+    selected = Path(project_root).resolve()
+    if not selected.is_dir() and not selected.is_file():
+        raise FileNotFoundError(f'Input not found: {selected}')
+    if selected.is_file() and selected.suffix.lower() not in ('.gds', '.json'):
+        raise ValueError(f'Expected a manifest JSON or GDS: {selected}')
+    project_root = selected if selected.is_dir() else selected.parent
     destination = (destination or project_root / "gds" / "base").resolve()
     copies: dict[Path, Path] = {}
+    if selected.is_file() and selected.suffix.lower() == '.gds':
+        copies[destination / selected.name] = selected
+        manifests = []
+    else:
+        manifests = [selected] if selected.is_file() else sorted(project_root.rglob(MANIFEST_NAME))
 
-    for manifest_path in sorted(project_root.rglob(MANIFEST_NAME)):
-        if destination in manifest_path.parents:
+    for manifest_path in manifests:
+        if selected.is_dir() and destination in manifest_path.parents:
             continue
 
         try:
@@ -77,6 +89,7 @@ def copy_drawing_files(project_root: Path, destination: Path | None = None) -> i
 
             copies[target] = source
 
+    protect_inputs(copies.keys(), [*copies.values(), *manifests])
     destination.mkdir(parents=True, exist_ok=True)
     for target, source in copies.items():
         shutil.copy2(source, target)
@@ -89,19 +102,15 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Copy gdsiiDrawingFiles from manifest.json files into gds/base."
     )
-    parser.add_argument(
-        "project_root",
-        nargs="?",
-        type=Path,
-        default=Path.cwd(),
-        help="Project directory to scan (default: current directory)",
-    )
+    add_input_arguments(parser, positional='project_root')
     parser.add_argument(
         "--destination",
         type=Path,
         help="Destination directory (default: PROJECT_ROOT/gds/base)",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    args.project_root = selected_input(parser, args, Path.cwd(), positional='project_root')
+    return args
 
 
 def main() -> None:

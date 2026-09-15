@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from input_selection import add_input_arguments, selected_input, gds_inputs, protect_inputs, aliases
+
 import argparse
 from dataclasses import dataclass
 from math import gcd
@@ -368,7 +370,7 @@ def parse_args() -> argparse.Namespace:
             "explicit GDS path overlaps."
         )
     )
-    parser.add_argument("gds", type=Path, help="Input GDS file")
+    add_input_arguments(parser, positional='gds')
     parser.add_argument(
         "--report",
         type=Path,
@@ -378,25 +380,23 @@ def parse_args() -> argparse.Namespace:
         "--lyrdb", type=Path,
         help="KLayout report path (default: beside input with .collinear.lyrdb suffix)",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    args.gds = selected_input(parser, args, positional='gds')
+    return args
 
 
-def main() -> int:
-    args = parse_args()
-    if not args.gds.is_file():
-        raise FileNotFoundError(f"GDS file not found: {args.gds}")
-
+def check_file(gds: Path, report: Path | None = None, lyrdb: Path | None = None) -> int:
     layout = pya.Layout()
-    layout.read(str(args.gds))
+    layout.read(str(gds))
     findings = check_layout(layout)
-    report_path = args.report or args.gds.with_suffix(".collinear.txt")
+    report_path = report or gds.with_suffix(".collinear.txt")
     error_blocks = format_error_groups(findings)
     summary = f"Found {len(findings)} polygon/path error(s)."
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(
         "\n\n".join([*error_blocks, summary]) + "\n", encoding="utf-8"
     )
-    lyrdb_path = args.lyrdb or args.gds.with_suffix(".collinear.lyrdb")
+    lyrdb_path = lyrdb or gds.with_suffix(".collinear.lyrdb")
     write_lyrdb(layout, findings, lyrdb_path)
     if error_blocks:
         print("\n\n".join(error_blocks))
@@ -404,6 +404,27 @@ def main() -> int:
     print(f"Wrote report: {report_path}")
     print(f"Wrote KLayout report: {lyrdb_path}")
     return 1 if findings else 0
+
+
+def check_files(input_path: Path, report: Path | None = None, lyrdb: Path | None = None) -> int:
+    input_path = Path(input_path).resolve()
+    files = gds_inputs(input_path)
+    if input_path.is_dir() and (report is not None or lyrdb is not None):
+        raise ValueError('--report and --lyrdb require a file input')
+    outputs = [p for gds in files for p in (report or gds.with_suffix('.collinear.txt'), lyrdb or gds.with_suffix('.collinear.lyrdb'))]
+    protect_inputs(outputs, files)
+    if len(outputs) == 2 and aliases(*outputs):
+        raise ValueError('Text and KLayout reports must have distinct paths')
+    failures = 0
+    for gds in files:
+        failures += check_file(gds, report, lyrdb)
+    print(f'Checked {len(files)} GDS file(s); {failures} file(s) with violations.')
+    return 1 if failures else 0
+
+
+def main() -> int:
+    args = parse_args()
+    return check_files(args.gds, args.report, args.lyrdb)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,8 @@
 """Refresh explicitly selected GDS library cells and report embedded-geometry XOR."""
 from __future__ import annotations
 
+from input_selection import add_input_arguments, selected_input, gds_inputs, protect_inputs, aliases
+
 import argparse
 import ast
 from collections import Counter
@@ -780,8 +782,7 @@ def markdown_report(report):
 def refresh_files(input_dir, output_dir, technology='TR-1um', *, catalog=None,
                   library_maps=None, cell_maps=None, replace_plain=False, configuration=None, pcell_maps=None):
     input_dir, output_dir = Path(input_dir).resolve(), Path(output_dir).resolve()
-    if not input_dir.is_dir():
-        raise FileNotFoundError(f'Input directory not found: {input_dir}')
+    sources = gds_inputs(input_dir)
     if input_dir == output_dir:
         raise ValueError('Input and output directories must differ')
     catalog = library_catalog(technology) if catalog is None else catalog
@@ -800,13 +801,14 @@ def refresh_files(input_dir, output_dir, technology='TR-1um', *, catalog=None,
         if (lib not in catalog or catalog[lib].layout().cell(cell) is None
                 or catalog[lib].layout().cell(cell).is_pcell_variant()):
             raise ValueError(f'Missing destination cell: {dest}')
-    sources = sorted(p for p in input_dir.iterdir() if p.is_file() and p.suffix.lower() == '.gds')
+    protect_inputs([output_dir / name for source in sources for name in (source.name, source.stem + '_xor.lyrdb')]
+                   + [output_dir / 'library_replace_report.json', output_dir / 'library_replace_report.md'], sources)
     for source in sources:
         target = output_dir / source.name
         if target.resolve() == source or (target.exists() and target.samefile(source)):
             raise ValueError(f'Output would overwrite input: {source}')
     output_dir.mkdir(parents=True, exist_ok=True)
-    report = dict(schema_version=2, configuration=dict(input_dir=str(input_dir), output_dir=str(output_dir),
+    report = dict(schema_version=2, configuration=dict(input_path=str(input_dir), input_type='directory' if input_dir.is_dir() else 'file', input_dir=str(input_dir if input_dir.is_dir() else input_dir.parent), output_dir=str(output_dir),
         technology=technology, library_mappings=library_maps, cell_mappings=cell_maps, pcell_mappings=pcell_maps,
         replace_non_library=replace_plain, **(configuration or {})),
         catalog={name: dict(cells=sorted(c.name for c in lib.layout().each_cell() if not c.is_pcell_variant() and not known_pcell_base(c.name, catalog)),
@@ -839,7 +841,7 @@ def main():
         stats.write_text(json.dumps(xor_report(before, after, report)))
         return
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--input-dir', type=Path, default=Path('gds/base'))
+    add_input_arguments(parser, legacy=('--input-dir',))
     parser.add_argument('--output-dir', type=Path, default=Path('gds/fix'))
     parser.add_argument('--pdk-root', type=Path, default=os.environ.get('PDK_ROOT'))
     parser.add_argument('--library', action='append', default=[], metavar='NAME=GDS_PATH')
@@ -848,6 +850,8 @@ def main():
     parser.add_argument('--replace-pcell', action='append', default=[], metavar='FILE:BASE->LIBRARY/DECLARATION')
     parser.add_argument('--replace-non-library', action='store_true')
     args = parser.parse_args()
+    args.input_dir = selected_input(parser, args, Path('gds/base'))
+    gds_inputs(args.input_dir)
     if args.pdk_root is None:
         parser.error('--pdk-root or PDK_ROOT is required')
     libraries = mapping_options(args.replace_library)

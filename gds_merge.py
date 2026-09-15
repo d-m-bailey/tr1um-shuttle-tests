@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+from input_selection import add_input_arguments, selected_input, gds_inputs, protect_inputs, aliases
+
 import argparse
 import json
 import os
@@ -37,15 +39,9 @@ def normalize_name(value: str | None) -> str:
 def find_gds_files(directory: str | os.PathLike[str], recursive: bool = False):
     """Return .gds files in the given directory."""
     base = Path(directory).resolve()
-    if not base.exists():
-        cprint(f"Error: Directory '{base}' does not exist.", "red", attrs=["bold"], file=sys.stderr)
-        return []
-    if not base.is_dir():
-        cprint(f"Error: '{base}' is not a directory.", "red", attrs=["bold"], file=sys.stderr)
-        return []
-
-    pattern = "**/*.gds" if recursive else "*.gds"
-    return sorted(base.glob(pattern), key=lambda p: p.name)
+    if recursive and base.is_dir():
+        return sorted((p for p in base.rglob('*') if p.is_file() and p.suffix.lower() == '.gds'), key=lambda p: str(p))
+    return gds_inputs(base)
 
 
 def load_manifest_entries(manifest_path: Path):
@@ -115,10 +111,27 @@ def merge_manifest_cells_to_aggregate(top_file_path, output_file_path, source_di
     if mode not in {"replace", "hierarchy"}:
         raise ValueError(f"Unsupported mode '{mode}'")
 
+    source_dir = Path(source_dir).resolve()
+    top_file_path, output_file_path = Path(top_file_path).resolve(), Path(output_file_path).resolve()
+    sources = gds_inputs(source_dir)
+    if source_dir.is_file():
+        protect_inputs([top_file_path, output_file_path], sources)
+    else:
+        sources = [p for p in sources if not aliases(p, top_file_path) and not aliases(p, output_file_path)]
+    manifest_entries = load_manifest_entries(Path(manifest_path))
+    if source_dir.is_file():
+        source_stem = normalize_name(source_dir.stem)
+        manifest_entries = [e for e in manifest_entries
+                            if normalize_name(ORDER_TO_LOCAL_GDS.get(e.get('orderId'))) == source_stem]
+        if len(manifest_entries) != 1 or not manifest_entries[0].get('gdsTopCell'):
+            raise ValueError('Source filename must map to exactly one aggregate ORD entry')
+    if not sources:
+        print('No source GDS files selected; aggregate unchanged.')
+        return 0
+
     target_layout = db.Layout()
     target_layout.read(str(top_file_path))
 
-    manifest_entries = load_manifest_entries(Path(manifest_path))
     processed = 0
 
     for entry in manifest_entries:
@@ -128,7 +141,14 @@ def merge_manifest_cells_to_aggregate(top_file_path, output_file_path, source_di
             cprint(f"Warning: manifest entry with orderId {order_id} has no gdsTopCell; skipping.", "yellow", file=sys.stderr)
             continue
 
-        source_gds_path = resolve_local_source_path(order_id, Path(source_dir))
+        if source_dir.is_file():
+            source_gds_path = source_dir
+        else:
+            local_name = ORDER_TO_LOCAL_GDS.get(order_id)
+            matches = [p for p in sources if normalize_name(p.stem) == normalize_name(local_name)] if local_name else []
+            source_gds_path = next((p for p in matches if p.name == local_name), matches[0] if matches else None)
+            if source_gds_path is None:
+                cprint(f'Warning: no source for {order_id}; skipping.', 'yellow', file=sys.stderr)
         if source_gds_path is None:
             continue
 
@@ -167,7 +187,7 @@ if __name__ == "__main__":
         description="Replace aggregate ORD cells with either the verified shape data or the full source hierarchy from a configurable GDS directory."
     )
     parser.add_argument("gds_top", nargs="?", default="../project/ALL_GDSII_MDP.gds", help="Aggregate GDS file to update.")
-    parser.add_argument("--gds-dir", "-d", default="gds/mdp", help="Directory containing the source GDS files to merge in.")
+    add_input_arguments(parser, legacy=('--gds-dir', '-d'))
     parser.add_argument("--manifest", default="../project/manifest.json", help="Project manifest containing ORD-to-cell mapping.")
     parser.add_argument("--gds_out", "-o", help="Output GDS file (default: replace the input aggregate)")
     parser.add_argument(
@@ -181,7 +201,7 @@ if __name__ == "__main__":
 
     gds_top = Path(args.gds_top).resolve()
     output_path = Path(args.gds_out).resolve() if args.gds_out else gds_top
-    source_dir = Path(args.gds_dir).resolve()
+    source_dir = selected_input(parser, args, Path('gds/mdp'))
     manifest_path = Path(args.manifest).resolve()
 
     merge_manifest_cells_to_aggregate(gds_top, output_path, source_dir, manifest_path, args.mode)
