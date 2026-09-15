@@ -393,10 +393,19 @@ PCell declaration name, and the complete parameter set, not generated suffixes:
 ### Non-library cells
 
 Inspect every original non-library cell, including top cells, against the
-current static library cell catalog using an exact cell-name match. Report all
-candidates as `LIBRARY/CELL`, whether replacement is enabled or not. A name
-match is initially a candidate, not evidence of geometric equivalence. If a
-non-library cell has same-name candidates in multiple libraries, compare its
+current static library cell catalog using suffix-insensitive cell-name matching.
+For this comparison only, strip the first `$` and everything following it from
+both the original local name and the library cell name. Thus `OSS_PAD`,
+`OSS_PAD$2`, `OSS_PAD$8$1`, and `OSS_PAD$copy` have the comparison name
+`OSS_PAD`; `OSS_PAD16` remains distinct. Matching is case-sensitive. This
+static-cell rule does not change the separate PCell classification policy.
+
+Keep original local names and exact library cell names in reports and
+replacement targets; do not rename source cells merely to discover candidates.
+Report candidates as `LIBRARY/CELL`, whether replacement is enabled or not.
+Deduplicate identical library/cell candidates. A normalized name match is only
+a candidate, not evidence of geometric equivalence. If there are multiple
+candidates, including multiple suffixed cells within one library, compare their
 recursive filled geometry with each candidate, per layer/datatype, in cell-local
 physical coordinates. Apply instance transforms/arrays, normalize database units
 on an exact common grid, and use KLayout region XOR so equivalent polygon
@@ -417,12 +426,31 @@ with no library are also excluded; handle them under the PCell policy above.
 - `--replace-non-library` enables replacement when there is exactly one
   matching static library cell. Ambiguous matches remain unchanged and are
   reported with all candidates.
-- Repeatable `--replace-cell 'LOCAL_CELL->LIBRARY/CELL'` explicitly selects a
-  target for a non-library cell, permits a different destination cell name,
-  and resolves ambiguous matches. It authorizes that replacement without
-  requiring `--replace-non-library`. It applies to matching original local
-  names in each input file; list each affected file in the report. Reject
-  conflicting selections and missing destinations. Report unused selections.
+- Repeatable `--replace-cell 'LOCAL_PATTERN->LIBRARY/CELL'` explicitly selects
+  an exact destination for matching original non-library cells. The source
+  pattern supports case-sensitive shell-style globbing: `*` matches zero or
+  more characters, `?` matches one character, and `[abc]` / `[!abc]` match
+  character classes. Match the entire original local cell name, including its
+  `$` suffix; do not normalize names before applying an explicit glob.
+- For example, `--replace-cell 'OSS_PAD$*->TR-1um_frame/OSS_PAD'` matches
+  `OSS_PAD$2` and `OSS_PAD$8$1`, but not the unsuffixed `OSS_PAD` or `OSS_PAD16`.
+  An exact source name remains supported. Quote the full mapping to prevent
+  shell expansion of `$`, wildcards, and `>`.
+- The destination is a literal existing `LIBRARY/CELL`, with no wildcard
+  expansion or captured-suffix substitution. Explicit mappings may choose a
+  differently named or geometrically different static cell and authorize
+  replacement without `--replace-non-library`. They never authorize PCell
+  replacement, including cells classified as generated PCells without metadata.
+- Expand patterns against original non-library cells in each selected input
+  file only. Imported cells are not matched again. Validate destinations and
+  expanded mappings before publishing any output files. If overlapping
+  patterns (including exact names) select different destinations for the same
+  cell, fail with a conflict; no first-match, last-match, or exact-name priority.
+  Multiple patterns selecting the same destination replace that cell only once.
+- Report each affected file, the original local name, the exact destination,
+  and the matching source pattern(s). Record mappings that match no eligible
+  original non-library cells as unused. Pattern matching does not affect the
+  suffix-normalized candidate list or geometric candidate narrowing.
 - An explicit cell selection takes precedence over automatic unique matching.
   Imported cells are not reconsidered as new replacement candidates.
 
@@ -571,6 +599,11 @@ from successful outputs of this run.
   --pdk-root /Users/kanobailey/TR-1um-prod \
   --replace-cell 'LOCAL_FRAME->TR-1um_frame/OSS_FRAME'
 
+# Replace suffixed non-library copies of OSS_PAD.
+.venv/bin/python update_gds_libraries.py \
+  --pdk-root /Users/kanobailey/TR-1um-prod \
+  --replace-cell 'OSS_PAD$*->TR-1um_frame/OSS_PAD'
+
 # Regenerate all variants of this PCell base; preserve other PCell bases.
 .venv/bin/python update_gds_libraries.py \
   --pdk-root /Users/kanobailey/TR-1um-prod \
@@ -679,6 +712,10 @@ unique/ambiguous plain-cell candidates and explicit
 selection, dependency collisions, instance transforms/arrays, unchanged
 replacements, and complete change accounting. Verify input preservation,
 context-free outputs, report parity/totals, empty inputs, and failure handling.
+Test suffix-insensitive static candidate discovery (including repeated and
+nonnumeric `$` suffixes), retention of exact names in reports, glob expansion
+against full local names, exact-selector compatibility, overlapping-pattern
+conflicts/deduplication, unused patterns, and exclusion of PCells/imported cells.
 Test unique, multiple, and absent geometric matches among same-name library
 candidates, including hierarchy, database units, and polygon fracturing. Verify
 that Markdown table lists render escaped names separated by `<br>` breaks.

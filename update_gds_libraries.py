@@ -5,6 +5,7 @@ from __future__ import annotations
 from input_selection import add_input_arguments, selected_input, gds_inputs, protect_inputs, aliases
 
 import argparse
+from fnmatch import fnmatchcase
 import ast
 from collections import Counter
 from fractions import Fraction
@@ -164,10 +165,27 @@ def classify_pcells(layout, identities, catalog):
     return identities
 
 
-def static_candidates(catalog, name):
-    return [f'{libname}/{name}' for libname, lib in sorted(catalog.items())
-            if (cell := lib.layout().cell(name)) is not None and not cell.is_pcell_variant()
-            and not known_pcell_base(name, catalog)]
+def static_candidates(catalog, name, *, ignore_suffix=False):
+    comparison = name.split('$', 1)[0] if ignore_suffix else name
+    return sorted({f'{libname}/{cell.name}'
+                   for libname, lib in catalog.items() for cell in lib.layout().each_cell()
+                   if (cell.name.split('$', 1)[0] if ignore_suffix else cell.name) == comparison
+                   and not cell.is_pcell_variant() and not known_pcell_base(cell.name, catalog)})
+
+
+def expand_cell_mappings(layout, identities, cell_maps):
+    """Expand globs on original eligible names; never resolve conflicts by order."""
+    expanded = {}
+    for cell in layout.each_cell():
+        if cell.name in identities:
+            continue
+        patterns = sorted(pattern for pattern in cell_maps if fnmatchcase(cell.name, pattern))
+        destinations = {cell_maps[pattern] for pattern in patterns}
+        if len(destinations) > 1:
+            raise ValueError(f'Conflicting --replace-cell patterns for {cell.name}: {patterns}')
+        if patterns:
+            expanded[cell.name] = (cell_maps[patterns[0]], patterns)
+    return expanded
 
 
 def layouts_match(first, second):
@@ -541,6 +559,7 @@ def process_file(source, output, catalog, library_maps, cell_maps, replace_plain
         if filename == source.name and any(pcell_base(c.name) == base and not identities.get(c.name, {}).get('pcell', False) for c in before.each_cell()):
             if not any(pcell_base(identities[n]['cell'] or n) == base for n in chosen):
                 raise ValueError('PCell selection identifies a non-PCell source')
+    expanded_cells = expand_cell_mappings(before, identities, cell_maps)
     selections = {}
     for name in sorted(identities):
         identity = identities[name]
@@ -591,26 +610,26 @@ def process_file(source, output, catalog, library_maps, cell_maps, replace_plain
     for cell in sorted(before.each_cell(), key=lambda c: c.name):
         if cell.name in identities:
             continue
-        named_candidates = static_candidates(catalog, cell.name)
+        named_candidates = static_candidates(catalog, cell.name, ignore_suffix=True)
         candidates = narrow_layout_candidates(cell, named_candidates, catalog)
         layout_matched = len(named_candidates) > 1 and len(candidates) == 1
-        explicit = cell_maps.get(cell.name)
+        explicit, matched_patterns = expanded_cells.get(cell.name, (None, []))
         if not candidates and not explicit:
             continue
         target = explicit or (candidates[0] if replace_plain and len(candidates) == 1 else None)
-        record = dict(local_cell=cell.name, candidates=candidates, selected=target,
+        record = dict(local_cell=cell.name, candidates=candidates, selected=target, matched_patterns=matched_patterns,
                       action='replaced' if target else 'preserved',
                       reason='explicit-cell-mapping' if explicit else 'unique-layout-match' if layout_matched else 'unique-name' if target else 'ambiguous' if len(candidates) > 1 else 'replacement-disabled')
         result['non_library_candidates'].append(record)
         if explicit:
-            result['used_cell_mappings'].append(cell.name)
+            result['used_cell_mappings'].extend(matched_patterns)
         if target:
             libname, cellname = target.split('/', 1)
             owner = catalog[libname].layout()
             selections[cell.name] = (owner, owner.cell(cellname))
             result['replacements'].append(dict(local_cell=cell.name, original_library=None,
                 original_cell=cell.name, destination_library=libname, destination_cell=cellname,
-                reason=record['reason'], action='replaced', modified=False))
+                reason=record['reason'], matched_patterns=matched_patterns, action='replaced', modified=False))
     protected_indices = {before.cell(n).cell_index() for n in protected}
     protected_tree = set(protected_indices)
     for index in protected_indices:
@@ -741,9 +760,9 @@ def markdown_report(report):
         if file['status'] != 'succeeded':
             lines.extend(['', 'No new output pair published for this file.'])
         lines.extend(['', '### Replacement actions'])
-        table(['Cell', 'Original library/cell', 'Destination', 'Reason', 'Modified'],
+        table(['Cell', 'Original library/cell', 'Destination', 'Reason', 'Matched patterns', 'Modified'],
               [(r['local_cell'], f"{r['original_library']}/{r['original_cell']}",
-                f"{r['destination_library']}/{r['destination_cell']}", r['reason'], r['modified']) for r in file.get('replacements', [])])
+                f"{r['destination_library']}/{r['destination_cell']}", r['reason'], r.get('matched_patterns', []), r['modified']) for r in file.get('replacements', [])])
         for kind, cells in file.get('changes', {}).items():
             lines.extend(['', f"### {kind.replace('_', ' ').title()} cells", '', '<br>'.join(esc(c) for c in cells) or 'None.'])
         lines.extend(['', '### Imported dependencies'])
@@ -755,8 +774,8 @@ def markdown_report(report):
                   [(r['local_cell'], r['saved_cell'], r['available'], r['candidates'], r['action'], r['reason'])
                    for r in issues if (r['original_library'] or '(unknown)') == lib])
         lines.extend(['', '### Non-library candidates'])
-        table(['Cell', 'Candidates', 'Selected', 'Action', 'Reason'],
-              [(r['local_cell'], r['candidates'], r['selected'], r['action'], r['reason']) for r in file.get('non_library_candidates', [])])
+        table(['Cell', 'Candidates', 'Selected', 'Action', 'Reason', 'Matched patterns'],
+              [(r['local_cell'], r['candidates'], r['selected'], r['action'], r['reason'], r.get('matched_patterns', [])) for r in file.get('non_library_candidates', [])])
         lines.extend(['', '### PCell variants used by refreshed parents'])
         table(['Library', 'Base cell', 'Created variants', 'Reused variants', 'Created from embedded data'],
               [(r['library'] or 'none', r['base_cell'], r['created'], r['reused'], r['embedded_without_parameters']) for r in file.get('pcell_dependency_variants', [])])
@@ -801,6 +820,15 @@ def refresh_files(input_dir, output_dir, technology='TR-1um', *, catalog=None,
         if (lib not in catalog or catalog[lib].layout().cell(cell) is None
                 or catalog[lib].layout().cell(cell).is_pcell_variant()):
             raise ValueError(f'Missing destination cell: {dest}')
+    if cell_maps:
+        # Discover conflicts across the full selected batch before publishing anything.
+        for source in sources:
+            try:
+                original, identities = read_plain(source)
+            except (ValueError, RuntimeError, OSError):
+                continue  # Existing per-file failure reporting handles unreadable inputs.
+            classify_pcells(original, identities, catalog)
+            expand_cell_mappings(original, identities, cell_maps)
     protect_inputs([output_dir / name for source in sources for name in (source.name, source.stem + '_xor.lyrdb')]
                    + [output_dir / 'library_replace_report.json', output_dir / 'library_replace_report.md'], sources)
     for source in sources:
@@ -846,7 +874,7 @@ def main():
     parser.add_argument('--pdk-root', type=Path, default=os.environ.get('PDK_ROOT'))
     parser.add_argument('--library', action='append', default=[], metavar='NAME=GDS_PATH')
     parser.add_argument('--replace-library', action='append', default=[], metavar='OLD->NEW')
-    parser.add_argument('--replace-cell', action='append', default=[], metavar='LOCAL->LIBRARY/CELL')
+    parser.add_argument('--replace-cell', action='append', default=[], metavar='PATTERN->LIBRARY/CELL', help='Case-sensitive glob on original non-library cell names; quote the mapping')
     parser.add_argument('--replace-pcell', action='append', default=[], metavar='FILE:BASE->LIBRARY/DECLARATION')
     parser.add_argument('--replace-non-library', action='store_true')
     args = parser.parse_args()

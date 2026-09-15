@@ -533,6 +533,62 @@ class PolicyTests(unittest.TestCase):
         b.shapes(second.layer(2, 0)).insert(pya.Box(20, 0, 40, 20))
         self.assertFalse(layouts_match(a, b))
 
+    def suffixed_submission(self, name='FRAME$8$1', filename='chip.gds'):
+        from update_gds_libraries import read_plain
+        self.submission(filename=filename)
+        path = self.base / filename
+        layout, _ = read_plain(path)
+        layout.rename_cell(layout.cell('FRAME').cell_index(), name)
+        layout.write(str(path))
+
+    def test_static_candidates_ignore_all_dollar_suffixes_on_both_sides(self):
+        self.suffixed_submission('FRAME$copy')
+        first = self.library('suffix_library', 10, cellname='FRAME$original')
+        self.library('unused_numbered', 10, cellname='FRAME16')
+        report = self.run_refresh(catalog={'suffix_library': first})
+        candidate = report['files'][0]['non_library_candidates'][0]
+        self.assertEqual(candidate['local_cell'], 'FRAME$copy')
+        self.assertEqual(candidate['candidates'], ['suffix_library/FRAME$original'])
+        self.assertEqual(candidate['action'], 'preserved')
+
+    def test_glob_replacements_deduplicate_and_report_patterns(self):
+        self.suffixed_submission()
+        lib = self.library('glob_destination', 30)
+        report = self.run_refresh(catalog={'glob_destination': lib}, cell_maps={
+            'FRAME$*': 'glob_destination/FRAME',
+            'FRAME$[0-9]$?': 'glob_destination/FRAME',
+            'missing*': 'glob_destination/FRAME'})
+        self.assertEqual(report['summary']['replaced_cells'], 1)
+        replacement = report['files'][0]['replacements'][0]
+        self.assertEqual(replacement['local_cell'], 'FRAME$8$1')
+        self.assertEqual(replacement['matched_patterns'], ['FRAME$*', 'FRAME$[0-9]$?'])
+        self.assertEqual(report['unused_mappings']['cells'], ['missing*'])
+        self.assertIn('FRAME$*', (self.root / 'fix/library_replace_report.md').read_text())
+
+    def test_glob_does_not_match_unsuffixed_names_or_pcells(self):
+        self.submission()
+        lib = self.library('glob_destination', 30)
+        report = self.run_refresh(catalog={'glob_destination': lib},
+                                  cell_maps={'FRAME$*': 'glob_destination/FRAME'})
+        self.assertEqual(report['summary']['replaced_cells'], 0)
+        self.assertEqual(report['unused_mappings']['cells'], ['FRAME$*'])
+        pcell_lib, _ = self.pcell_submission()
+        report = self.run_refresh(catalog={'glob_destination': lib, 'policy_sizes': pcell_lib},
+                                  cell_maps={'SIZE1*': 'glob_destination/FRAME'})
+        self.assertEqual(report['summary']['replaced_cells'], 0)
+        self.assertEqual(report['unused_mappings']['cells'], ['SIZE1*'])
+
+    def test_glob_conflict_in_later_file_prevents_all_publication(self):
+        self.suffixed_submission('FRAME$1', 'a.gds')
+        self.suffixed_submission('FRAME$2', 'z.gds')
+        first = self.library('glob_first', 30)
+        second = self.library('glob_second', 40)
+        with self.assertRaisesRegex(ValueError, 'Conflicting --replace-cell'):
+            self.run_refresh(catalog={'glob_first': first, 'glob_second': second}, cell_maps={
+                'FRAME$*': 'glob_first/FRAME', 'FRAME$2': 'glob_second/FRAME'})
+        self.assertFalse((self.root / 'fix/a.gds').exists())
+        self.assertFalse((self.root / 'fix/library_replace_report.json').exists())
+
 
 if __name__ == '__main__':
     unittest.main()
