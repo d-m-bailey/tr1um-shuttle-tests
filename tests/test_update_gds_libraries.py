@@ -489,6 +489,50 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(report['summary']['xor_markers'], 0)
         self.assertEqual(report['summary']['modified_cells'], 0)
 
+    def test_unique_layout_match_narrows_candidates_and_can_replace(self):
+        self.submission()
+        first = self.library('matching_library', 10)
+        other = self.library('different_library', 30)
+        catalog = {'matching_library': first, 'different_library': other}
+        report = self.run_refresh(catalog=catalog)
+        record = report['files'][0]['non_library_candidates'][0]
+        self.assertEqual(record['candidates'], ['matching_library/FRAME'])
+        self.assertEqual(record['action'], 'preserved')
+        report = self.run_refresh(catalog=catalog, replace_plain=True)
+        self.assertEqual(report['summary']['replaced_cells'], 1)
+        self.assertEqual(report['files'][0]['replacements'][0]['reason'], 'unique-layout-match')
+
+    def test_multiple_or_zero_layout_matches_keep_all_candidates_with_breaks(self):
+        self.submission()
+        first = self.library('candidate_one', 10)
+        second = self.library('candidate_two', 10)
+        catalog = {'candidate_one': first, 'candidate_two': second}
+        for width in (10, 30):
+            for lib in (first, second):
+                cell = lib.layout().cell('FRAME')
+                cell.clear()
+                cell.shapes(lib.layout().layer(1, 0)).insert(pya.Box(0, 0, width, 10))
+            report = self.run_refresh(catalog=catalog, replace_plain=True)
+            self.assertEqual(len(report['files'][0]['non_library_candidates'][0]['candidates']), 2)
+            self.assertEqual(report['summary']['replaced_cells'], 0)
+            md = (self.root / 'fix/library_replace_report.md').read_text()
+            self.assertIn('candidate&#95;one/FRAME<br>candidate&#95;two/FRAME', md)
+            self.assertNotIn('&lt;br&gt;', md)
+
+    def test_layout_match_handles_hierarchy_units_and_fracturing(self):
+        from update_gds_libraries import layouts_match
+        first, second = pya.Layout(), pya.Layout()
+        first.dbu, second.dbu = 0.002, 0.001
+        a, b = first.create_cell('A'), second.create_cell('B')
+        child = first.create_cell('CHILD')
+        child.shapes(first.layer(1, 0)).insert(pya.Box(0, 0, 10, 10))
+        a.insert(pya.CellInstArray(child.cell_index(), pya.Trans(10, 0)))
+        b.shapes(second.layer(1, 0)).insert(pya.Box(20, 0, 30, 20))
+        b.shapes(second.layer(1, 0)).insert(pya.Box(30, 0, 40, 20))
+        self.assertTrue(layouts_match(a, b))
+        b.shapes(second.layer(2, 0)).insert(pya.Box(20, 0, 40, 20))
+        self.assertFalse(layouts_match(a, b))
+
 
 if __name__ == '__main__':
     unittest.main()
