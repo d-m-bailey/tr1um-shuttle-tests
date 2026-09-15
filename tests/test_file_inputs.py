@@ -22,8 +22,9 @@ class FileInputs(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve()
-        self.source = self.root / 'sources'
-        self.source.mkdir()
+        self.collection = self.root / 'sources'
+        self.source = self.collection / 'ord-1'
+        self.source.mkdir(parents=True)
         self.output = self.root / 'output'
         self.output.mkdir()
 
@@ -47,7 +48,7 @@ class FileInputs(unittest.TestCase):
         self.gds('b.gds')
         (self.source/'ignored.txt').write_text('x')
         self.assertEqual(gds_inputs(first), [first])
-        self.assertEqual(len(gds_inputs(self.source)), 2)
+        self.assertEqual(len(gds_inputs(self.collection)), 2)
         with self.assertRaises(ValueError):
             gds_inputs(self.source/'ignored.txt')
         with self.assertRaises(FileNotFoundError):
@@ -63,10 +64,10 @@ class FileInputs(unittest.TestCase):
         manifest = self.source/'one.JSON'
         manifest.write_text(json.dumps({'gdsiiDrawingFiles': ['A.GDS']}))
         self.assertEqual(copy_drawing_files(manifest, self.output), 1)
-        self.assertEqual([p.name for p in self.output.iterdir()], ['A.GDS'])
+        self.assertEqual([p.relative_to(self.output).as_posix() for p in self.output.rglob('*.GDS')], ['ord-1/A.GDS'])
         self.assertEqual(copy_drawing_files(first, self.output), 1)
         with self.assertRaises(ValueError):
-            copy_drawing_files(first, self.source)
+            copy_drawing_files(first, self.collection)
 
     def test_drc_single_file_summary_and_no_sibling_invocation(self):
         first = self.gds('A.GDS')
@@ -80,7 +81,7 @@ class FileInputs(unittest.TestCase):
             self.assertEqual(run_drc(first, self.root), 1)
             self.assertEqual(runner.call_count, 1)
         summary = json.loads((self.source/'drc_summary.json').read_text())
-        self.assertEqual(list(summary['reports']), ['A.GDS'])
+        self.assertEqual(list(summary['reports']), ['ord-1/A.GDS'])
         self.assertTrue((self.source/'drc_summary.md').is_file())
         self.assertFalse((self.source/'b.lyrdb').exists())
 
@@ -92,21 +93,21 @@ class FileInputs(unittest.TestCase):
         with patch('convert_gds_to_mdp.subprocess.run') as runner:
             self.assertEqual(convert_gds_files(first, self.output, converter, rule), 1)
             self.assertEqual(runner.call_count, 1)
-            self.assertEqual(runner.call_args.args[0][-1], str(self.output/'A.mdp.gds'))
+            self.assertEqual(runner.call_args.args[0][-1], str(self.output/'ord-1/A.mdp.gds'))
 
     def test_library_refresh_single_file(self):
         first = self.gds('A.GDS')
         self.gds('b.gds')
         untouched = self.output/'b.gds'; untouched.write_bytes(b'unchanged')
         self.assertEqual(refresh_files(first, self.output, catalog={}), 1)
-        summary = json.loads((self.output/'library_replace_report.json').read_text())
+        summary = json.loads((self.source/'library_replace_report.json').read_text())
         self.assertEqual(summary['configuration']['input_type'], 'file')
         self.assertEqual(len(summary['files']), 1)
         self.assertEqual(untouched.read_bytes(), b'unchanged')
 
     def test_collinear_directory_continues_after_findings(self):
         self.gds('a.gds', bad=True); self.gds('b.GDS', bad=True)
-        self.assertEqual(check_files(self.source), 1)
+        self.assertEqual(check_files(self.collection), 1)
         self.assertTrue((self.source/'a.collinear.lyrdb').is_file())
         self.assertTrue((self.source/'b.collinear.lyrdb').is_file())
         with self.assertRaises(ValueError):
@@ -132,6 +133,118 @@ class FileInputs(unittest.TestCase):
         self.assertEqual(result.cell('OTHER').bbox().width(),10)
         with self.assertRaises(ValueError):
             merge_manifest_cells_to_aggregate(aggregate,target,self.gds('unmapped.gds'),manifest,'replace')
+
+    def test_nested_duplicate_names_and_exact_depth(self):
+        first = self.gds('chip.GDS')
+        other = self.collection / 'ord-2'
+        other.mkdir()
+        second = other / first.name
+        second.write_bytes(first.read_bytes())
+        (self.collection / 'ignored.gds').write_bytes(first.read_bytes())
+        deeper = other / 'deep'
+        deeper.mkdir()
+        (deeper / 'ignored.gds').write_bytes(first.read_bytes())
+        self.assertEqual(gds_inputs(self.collection), [first, second])
+        rule = self.root / 'run.drc'
+        rule.touch()
+        def fake(command, **kwargs):
+            report = Path(next(arg[7:] for arg in command if arg.startswith('report=')))
+            report.write_text('<report-database><items/></report-database>')
+        with patch('run_klayout_drc.subprocess.run', side_effect=fake):
+            self.assertEqual(run_drc(self.collection, self.root, output_dir=self.output), 2)
+        summary = json.loads((self.output / 'drc_summary.json').read_text())
+        self.assertEqual(list(summary['reports']), ['ord-1/chip.GDS', 'ord-2/chip.GDS'])
+        for item in summary['reports'].values():
+            self.assertTrue((self.output / item['report']).is_file())
+        self.assertEqual(refresh_files(self.collection, self.output, catalog={}), 2)
+        report = json.loads((self.output / 'library_replace_report.json').read_text())
+        self.assertEqual([f['source_id'] for f in report['files']], ['ord-1/chip.GDS', 'ord-2/chip.GDS'])
+        for submission in ('ord-1', 'ord-2'):
+            self.assertTrue((self.output / submission / 'chip.GDS').is_file())
+            self.assertTrue((self.output / submission / 'chip_xor.lyrdb').is_file())
+        converter = self.root / 'converter.py'
+        converter.touch()
+        with patch('convert_gds_to_mdp.subprocess.run') as runner:
+            self.assertEqual(convert_gds_files(self.collection, self.output, converter, rule), 2)
+            self.assertEqual({Path(call.args[0][-1]).parent.name for call in runner.call_args_list}, {'ord-1', 'ord-2'})
+        self.assertEqual(check_files(self.collection, output_dir=self.output), 0)
+        self.assertTrue((self.output / 'ord-2/chip.collinear.lyrdb').is_file())
+
+    def test_single_report_routing_and_batch_preservation(self):
+        source = self.gds('chip.gds')
+        batch = self.output / 'library_replace_report.json'
+        batch.write_text('batch sentinel')
+        refresh_files(source, self.output, catalog={})
+        self.assertEqual(batch.read_text(), 'batch sentinel')
+        report = json.loads((self.source / 'library_replace_report.json').read_text())
+        self.assertTrue((self.source / report['files'][0]['xor']['report']).is_file())
+        rule = self.root / 'run.drc'
+        rule.touch()
+        def fake(command, **kwargs):
+            Path(next(arg[7:] for arg in command if arg.startswith('report='))).write_text('<report-database><items/></report-database>')
+        with patch('run_klayout_drc.subprocess.run', side_effect=fake):
+            run_drc(source, self.root, output_dir=self.output)
+        self.assertTrue((self.source / 'drc_summary.md').is_file())
+        self.assertFalse((self.output / 'drc_summary.json').exists())
+        self.assertTrue((self.output / 'ord-1/chip.lyrdb').is_file())
+
+    def test_copy_duplicate_names_and_colliding_submission_names(self):
+        users = self.root / 'users'
+        for name, data in [('ord-1', b'first'), ('ord-2', b'second')]:
+            folder = users / name
+            folder.mkdir(parents=True)
+            (folder / 'chip.gds').write_bytes(data)
+            (folder / 'manifest.json').write_text('{"gdsiiDrawingFiles": "chip.gds"}')
+        self.assertEqual(copy_drawing_files(users, self.output), 2)
+        self.assertEqual((self.output / 'ord-1/chip.gds').read_bytes(), b'first')
+        self.assertEqual((self.output / 'ord-2/chip.gds').read_bytes(), b'second')
+        duplicate = users / 'nested/ord-1'
+        duplicate.mkdir(parents=True)
+        (duplicate / 'chip.gds').write_bytes(b'conflict')
+        (duplicate / 'manifest.json').write_text('{"gdsiiDrawingFiles": "chip.gds"}')
+        target = self.root / 'new-output'
+        with self.assertRaisesRegex(ValueError, 'collision'):
+            copy_drawing_files(users, target)
+        self.assertFalse(target.exists())
+
+    def test_ambiguous_pcell_file_selector_fails_before_output(self):
+        first = self.gds('chip.gds')
+        other = self.collection / 'ord-2'
+        other.mkdir()
+        (other / first.name).write_bytes(first.read_bytes())
+        target = self.root / 'new-output'
+        with self.assertRaisesRegex(ValueError, 'Ambiguous PCell'):
+            refresh_files(self.collection, target, catalog={}, pcell_maps={'chip.gds:BASE': 'LIB/BASE'})
+        self.assertFalse(target.exists())
+
+    def test_merge_duplicate_filenames_uses_submission_identity(self):
+        first = self.gds('chip.gds', width=20)
+        first_dir = self.collection / 'ord_260820_054538_01'
+        self.source.rename(first_dir)
+        self.source = first_dir
+        second_dir = self.collection / 'ORD-260530-202824-01'
+        second_dir.mkdir()
+        second = second_dir / 'chip.gds'
+        second.write_bytes((first_dir / first.name).read_bytes())
+        aggregate = self.root / 'aggregate.gds'
+        layout = pya.Layout()
+        for name in ('ZEP', 'OTHER'):
+            layout.create_cell(name).shapes(layout.layer(1, 0)).insert(pya.Box(0, 0, 5, 5))
+        layout.write(str(aggregate))
+        manifest = self.root / 'manifest.json'
+        manifest.write_text(json.dumps({'entries': [
+            {'type': 'user', 'orderId': 'ORD-260820-054538-01', 'gdsTopCell': 'ZEP'},
+            {'type': 'user', 'orderId': 'ORD-260530-202824-01', 'gdsTopCell': 'OTHER'}]}))
+        target = self.output / 'aggregate.gds'
+        self.assertEqual(merge_manifest_cells_to_aggregate(aggregate, target, self.collection, manifest, 'replace'), 2)
+        result = pya.Layout()
+        result.read(str(target))
+        self.assertEqual([result.cell(name).bbox().width() for name in ('ZEP', 'OTHER')], [20, 20])
+        (first_dir / 'another.gds').write_bytes(second.read_bytes())
+        self.assertEqual(merge_manifest_cells_to_aggregate(aggregate, target, self.collection, manifest, 'replace'), 1)
+        result = pya.Layout()
+        result.read(str(target))
+        self.assertEqual(result.cell('ZEP').bbox().width(), 5)
 
     def test_cli_conflicts_and_legacy_file_rejection(self):
         first=self.gds('a.gds')

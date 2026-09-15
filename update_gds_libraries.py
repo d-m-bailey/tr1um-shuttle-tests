@@ -2,8 +2,9 @@
 """Refresh explicitly selected GDS library cells and report embedded-geometry XOR."""
 from __future__ import annotations
 
-from input_selection import add_input_arguments, selected_input, gds_inputs, protect_inputs, aliases
+from input_selection import add_input_arguments, selected_input, gds_inputs, protect_inputs, aliases, submission_path, report_destination
 
+from urllib.parse import quote
 import argparse
 from fnmatch import fnmatchcase
 import ast
@@ -234,7 +235,7 @@ def pcell_mapping_options(values):
     for value in values:
         source, sep, target = value.partition('->')
         filename, colon, name = source.partition(':')
-        if not sep or not colon or not filename or not name or Path(filename).name != filename:
+        if not sep or not colon or not filename or not name or Path(filename).is_absolute() or ".." in Path(filename).parts:
             raise ValueError('--replace-pcell requires FILE.gds:BASE->LIBRARY/DECLARATION')
         normalized.append(f'{filename}:{pcell_base(name)}->{target}')
     return mapping_options(normalized, cell=True)
@@ -750,8 +751,8 @@ def markdown_report(report):
               [(r['library'] if r['library'] is not None else 'none', r['available'] if r['available'] is not None else 'n/a',
                 r['base_cells'], r['used'], r['selected'], r['fully_replaced'], r['partially_replaced'], r['preserved'], r['unresolved_selected']) for r in rows])
     for file in report['files']:
-        lines.extend(['', f"## {esc(Path(file['input']).name)} — {file['status']}", '',
-                      f"Input: {esc(file['input'])}", '', f"Output: {esc(file['output'])}", '',
+        lines.extend(['', f"## {esc(file.get('source_id', submission_path(file['input']).as_posix()))} — {file['status']}", '',
+                      f"Input: {esc(file['input'])}", '', f"Output: [{esc(file['output'])}]({quote(file.get('output_report_path', file['output']))})", '',
                       f"Original cells examined: {file.get('original_cells', 0)}", '',
                       f"Output existed before run: {file['preexisting_output']}"])
         for key in ('warnings', 'errors'):
@@ -788,7 +789,7 @@ def markdown_report(report):
             table(['Metric', 'Count'], file['summary'].items())
         if 'xor' in file:
             xor = file['xor']
-            lines.extend(['', f"### XOR: {esc(xor['report'])}", '', f"Markers: {xor['markers']}; summed area: {xor['area_um2']} µm²"])
+            lines.extend(['', f"### XOR: [{esc(xor['report'])}]({quote(xor['report'])})", '', f"Markers: {xor['markers']}; summed area: {xor['area_um2']} µm²"])
             table(['Top cell', 'Layer/datatype', 'Markers', 'Area (µm²)'],
                   [(r['top_cell'], f"{r['layer']}/{r['datatype']}", r['markers'], r['area_um2']) for r in xor['breakdown']])
     lines.extend(['', '## Unused mappings', '', '```json', json.dumps(report['unused_mappings'], indent=2), '```', '', '## Total summary'])
@@ -802,11 +803,26 @@ def refresh_files(input_dir, output_dir, technology='TR-1um', *, catalog=None,
                   library_maps=None, cell_maps=None, replace_plain=False, configuration=None, pcell_maps=None):
     input_dir, output_dir = Path(input_dir).resolve(), Path(output_dir).resolve()
     sources = gds_inputs(input_dir)
+    summary_dir = output_dir if input_dir.is_dir() else input_dir.parent
     if input_dir == output_dir:
         raise ValueError('Input and output directories must differ')
     catalog = library_catalog(technology) if catalog is None else catalog
     library_maps, cell_maps = library_maps or {}, cell_maps or {}
     pcell_maps = pcell_mapping_options([f'{k}->{v}' for k, v in (pcell_maps or {}).items()])
+    source_pcell_maps = {source: {} for source in sources}
+    selector_origins = {source: {} for source in sources}
+    for selector, destination in pcell_maps.items():
+        filename, base = selector.split(':', 1)
+        matches = [source for source in sources if filename in (source.name, submission_path(source).as_posix())]
+        if len(matches) > 1:
+            raise ValueError(f'Ambiguous PCell file selector: {filename}; use submission/file.gds')
+        for source in matches:
+            local = f'{source.name}:{base}'
+            previous = source_pcell_maps[source].get(local)
+            if previous is not None and previous != destination:
+                raise ValueError(f'Conflicting PCell mappings: {selector}')
+            source_pcell_maps[source][local] = destination
+            selector_origins[source].setdefault(local, []).append(selector)
     for dest in pcell_maps.values():
         lib, declaration = dest.split('/', 1)
         if (lib not in catalog or declaration != pcell_base(declaration)
@@ -829,10 +845,10 @@ def refresh_files(input_dir, output_dir, technology='TR-1um', *, catalog=None,
                 continue  # Existing per-file failure reporting handles unreadable inputs.
             classify_pcells(original, identities, catalog)
             expand_cell_mappings(original, identities, cell_maps)
-    protect_inputs([output_dir / name for source in sources for name in (source.name, source.stem + '_xor.lyrdb')]
-                   + [output_dir / 'library_replace_report.json', output_dir / 'library_replace_report.md'], sources)
+    protect_inputs([output_dir / source.parent.name / name for source in sources for name in (source.name, source.stem + '_xor.lyrdb')]
+                   + [summary_dir / 'library_replace_report.json', summary_dir / 'library_replace_report.md'], sources)
     for source in sources:
-        target = output_dir / source.name
+        target = output_dir / submission_path(source)
         if target.resolve() == source or (target.exists() and target.samefile(source)):
             raise ValueError(f'Output would overwrite input: {source}')
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -842,13 +858,19 @@ def refresh_files(input_dir, output_dir, technology='TR-1um', *, catalog=None,
         catalog={name: dict(cells=sorted(c.name for c in lib.layout().each_cell() if not c.is_pcell_variant() and not known_pcell_base(c.name, catalog)),
                             pcell_declaration_count=len(lib.layout().pcell_names())) for name, lib in sorted(catalog.items())}, files=[])
     for source in sources:
-        result = dict(input=str(source), output=str(output_dir / source.name), status='failed',
-                      warnings=[], errors=[], preexisting_output=(output_dir / source.name).exists())
+        file_output = output_dir / source.parent.name
+        file_output.mkdir(parents=True, exist_ok=True)
+        result = dict(input=str(source), source_id=submission_path(source).as_posix(), output=str(file_output / source.name), status='failed',
+                      warnings=[], errors=[], preexisting_output=(file_output / source.name).exists())
         try:
-            process_file(source, output_dir, catalog, library_maps, cell_maps, replace_plain, result=result, pcell_maps=pcell_maps)
+            process_file(source, file_output, catalog, library_maps, cell_maps, replace_plain, result=result, pcell_maps=source_pcell_maps[source])
         except Exception as exc:
             detail = exc.stderr if isinstance(exc, subprocess.CalledProcessError) else str(exc)
             result['errors'].append(detail)
+        result['output_report_path'] = os.path.relpath(file_output / source.name, summary_dir)
+        result['used_pcell_mappings'] = [original for local in result.get('used_pcell_mappings', []) for original in selector_origins[source].get(local, [])]
+        if 'xor' in result:
+            result['xor']['report'] = os.path.relpath(file_output / (source.stem + '_xor.lyrdb'), summary_dir)
         report['files'].append(result)
         print(f"{source.name}: {result['status']}" + (f"; {len(result['changes']['modified'])} modified cells; {result['xor']['markers']} XOR markers" if result['status'] == 'succeeded' else f"; {result['errors']}"), flush=True)
     report['summary'] = totals(report['files'])
@@ -856,7 +878,7 @@ def refresh_files(input_dir, output_dir, technology='TR-1um', *, catalog=None,
     report['unused_mappings'] = dict(pcells=sorted(set(pcell_maps) - {n for f in report['files'] for n in f.get('used_pcell_mappings', [])}), libraries=sorted(set(library_maps) - {n for f in report['files'] for n in f.get('used_library_mappings', [])}),
                                      cells=sorted(set(cell_maps) - {n for f in report['files'] for n in f.get('used_cell_mappings', [])}))
     for suffix, content in [('json', json.dumps(report, indent=2, ensure_ascii=False) + '\n'), ('md', markdown_report(report))]:
-        (output_dir / ('library_replace_report.' + suffix)).write_text(content, encoding='utf-8')
+        (summary_dir / ('library_replace_report.' + suffix)).write_text(content, encoding='utf-8')
     print(json.dumps(report['summary'], indent=2))
     if report['summary']['files_failed']:
         raise RuntimeError('One or more files failed; see library_replace_report.json')

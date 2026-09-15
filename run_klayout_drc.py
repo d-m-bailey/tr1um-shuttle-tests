@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
-from input_selection import add_input_arguments, selected_input, gds_inputs, protect_inputs, aliases
+from input_selection import add_input_arguments, selected_input, gds_inputs, protect_inputs, aliases, submission_path, report_destination
 
+import os
+from urllib.parse import quote
 import argparse
 from collections import Counter
 import json
@@ -55,6 +57,8 @@ def format_markdown_summary(summary: dict) -> str:
         lines.extend(["", "No chips were checked."])
     for chip, result in sorted(reports.items()):
         lines.extend(["", f"### {escape(chip)}", ""])
+        if result.get("report"):
+            lines.extend([f"[KLayout report]({quote(result['report'])})", ""])
         if not result["violations"]:
             lines.append("No DRC errors.")
             continue
@@ -81,7 +85,7 @@ def write_summary(summary_path: Path, reports: list[Path], sources: list[Path] |
     """Write JSON and Markdown summaries keyed by GDS filename."""
     summary = {
         "reports": {
-            (sources[index].name if sources is not None else report.with_suffix(".gds").name): summarize_report(report)
+            (submission_path(sources[index]).as_posix() if sources is not None else report.with_suffix(".gds").name): dict(summarize_report(report), report=os.path.relpath(report, summary_path.parent))
             for index, report in enumerate(reports)
         }
     }
@@ -104,13 +108,14 @@ def run_drc(
     rule_name: str = DEFAULT_RULE_NAME,
     summary_path: Path | None = None,
     skip_warnings: bool = False,
+    output_dir: Path | None = None,
 ) -> int:
     """Run DRC on a file or directory and return the selected file count."""
     gds_dir = gds_dir.resolve()
     rule_dir = rule_dir.resolve()
     rule_path = rule_dir / rule_name
     gds_files = gds_inputs(gds_dir)
-    report_dir = gds_dir if gds_dir.is_dir() else gds_dir.parent
+    report_dir = (Path(output_dir) if output_dir is not None else gds_dir) if gds_dir.is_dir() else gds_dir.parent
     summary_path = (summary_path or report_dir / DEFAULT_SUMMARY_NAME).resolve()
     if not rule_path.is_file():
         raise FileNotFoundError(f"DRC rule file not found: {rule_path}")
@@ -118,11 +123,12 @@ def run_drc(
     markdown_path = summary_path.with_suffix('.md')
     if markdown_path == summary_path:
         markdown_path = summary_path.with_name(summary_path.name + '.md')
-    protect_inputs([summary_path, markdown_path, *[p.with_suffix('.lyrdb') for p in gds_files]], gds_files)
+    protect_inputs([summary_path, markdown_path, *[report_destination(p, output_dir).with_suffix('.lyrdb') for p in gds_files]], gds_files)
 
     reports = []
     for gds_path in gds_files:
-        report_path = gds_path.with_suffix(".lyrdb")
+        report_path = report_destination(gds_path, output_dir).with_suffix(".lyrdb")
+        report_path.parent.mkdir(parents=True, exist_ok=True)
         command = [
             klayout,
             "-b",
@@ -149,6 +155,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run KLayout DRC on every GDS file in gds/base."
     )
+    parser.add_argument('--output-dir', type=Path, help='Report output root')
     add_input_arguments(parser, legacy=('--gds-dir',))
     parser.add_argument(
         "--rule-dir",
@@ -190,6 +197,7 @@ def main() -> None:
         args.rule_name,
         args.summary,
         args.skip_warnings,
+        args.output_dir,
     )
 
 

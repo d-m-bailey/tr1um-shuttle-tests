@@ -32,7 +32,7 @@ def pdk_path(relative_path: Path) -> Path:
 
 def converted_path(gds_path: Path, output_dir: Path) -> Path:
     """Return the MDP output path for one input GDS file."""
-    return output_dir / gds_path.with_suffix(".mdp.gds").name
+    return output_dir / gds_path.parent.name / gds_path.with_suffix(".mdp.gds").name
 
 
 def convert_gds_files(
@@ -58,6 +58,7 @@ def convert_gds_files(
     protect_inputs([out for _, out in conversions], gds_files)
     output_dir.mkdir(parents=True, exist_ok=True)
     for input_gds, output_gds in conversions:
+        output_gds.parent.mkdir(parents=True, exist_ok=True)
         top = input_gds.stem
         command = [
             sys.executable,

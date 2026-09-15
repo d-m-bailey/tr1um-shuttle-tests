@@ -39,8 +39,6 @@ def normalize_name(value: str | None) -> str:
 def find_gds_files(directory: str | os.PathLike[str], recursive: bool = False):
     """Return .gds files in the given directory."""
     base = Path(directory).resolve()
-    if recursive and base.is_dir():
-        return sorted((p for p in base.rglob('*') if p.is_file() and p.suffix.lower() == '.gds'), key=lambda p: str(p))
     return gds_inputs(base)
 
 
@@ -119,12 +117,37 @@ def merge_manifest_cells_to_aggregate(top_file_path, output_file_path, source_di
     else:
         sources = [p for p in sources if not aliases(p, top_file_path) and not aliases(p, output_file_path)]
     manifest_entries = load_manifest_entries(Path(manifest_path))
+    def order_key(value):
+        return (value or '').replace('-', '_').casefold()
+
+    def mapped_name(order):
+        return next((name for key, name in ORDER_TO_LOCAL_GDS.items() if order_key(key) == order_key(order)), None)
+
+    def candidates(entry):
+        order = entry.get('orderId')
+        submission = [p for p in sources if order_key(p.parent.name) == order_key(order)]
+        local_name = mapped_name(order)
+        def name_matches(path):
+            return normalize_name(path.stem) == normalize_name(local_name)
+        if submission:
+            if len(submission) == 1:
+                return submission
+            return [p for p in submission if local_name and name_matches(p)]
+        known_orders = {order_key(e.get("orderId")) for e in manifest_entries}
+        matches = [p for p in sources if local_name and name_matches(p)
+                   and order_key(p.parent.name) not in known_orders]
+        # Filename fallback must identify both a unique file and a unique ORD.
+        owners = [e for e in manifest_entries if local_name and
+                  normalize_name(mapped_name(e.get('orderId'))) == normalize_name(local_name)]
+        return matches if len(owners) == 1 else []
+
+    selections = [(entry, candidates(entry)) for entry in manifest_entries]
+    selections = [(entry, matches if len(matches) == 1 and sum(matches[0] in others for _, others in selections) == 1 else [])
+                  for entry, matches in selections]
     if source_dir.is_file():
-        source_stem = normalize_name(source_dir.stem)
-        manifest_entries = [e for e in manifest_entries
-                            if normalize_name(ORDER_TO_LOCAL_GDS.get(e.get('orderId'))) == source_stem]
-        if len(manifest_entries) != 1 or not manifest_entries[0].get('gdsTopCell'):
-            raise ValueError('Source filename must map to exactly one aggregate ORD entry')
+        selections = [(entry, matches) for entry, matches in selections if len(matches) == 1]
+        if len(selections) != 1 or not selections[0][0].get('gdsTopCell'):
+            raise ValueError('Source must map to exactly one aggregate ORD entry')
     if not sources:
         print('No source GDS files selected; aggregate unchanged.')
         return 0
@@ -134,23 +157,17 @@ def merge_manifest_cells_to_aggregate(top_file_path, output_file_path, source_di
 
     processed = 0
 
-    for entry in manifest_entries:
+    for entry, matches in selections:
         order_id = entry.get("orderId")
         target_cell_name = entry.get("gdsTopCell")
         if not target_cell_name:
             cprint(f"Warning: manifest entry with orderId {order_id} has no gdsTopCell; skipping.", "yellow", file=sys.stderr)
             continue
 
-        if source_dir.is_file():
-            source_gds_path = source_dir
-        else:
-            local_name = ORDER_TO_LOCAL_GDS.get(order_id)
-            matches = [p for p in sources if normalize_name(p.stem) == normalize_name(local_name)] if local_name else []
-            source_gds_path = next((p for p in matches if p.name == local_name), matches[0] if matches else None)
-            if source_gds_path is None:
-                cprint(f'Warning: no source for {order_id}; skipping.', 'yellow', file=sys.stderr)
-        if source_gds_path is None:
+        if len(matches) != 1:
+            cprint(f'Warning: no unique source for {order_id}; skipping.', 'yellow', file=sys.stderr)
             continue
+        source_gds_path = matches[0]
 
         if not target_layout.has_cell(target_cell_name):
             cprint(

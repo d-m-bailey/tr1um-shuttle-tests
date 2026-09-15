@@ -13,8 +13,8 @@ class RefreshTests(unittest.TestCase):
     def test_refreshes_saved_reference_and_preserves_input(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source_dir = root / 'base'
-            source_dir.mkdir()
+            source_dir = root / 'base/submission'
+            source_dir.mkdir(parents=True)
             library = pya.Library()
             lib_layout = library.layout()
             layer = lib_layout.layer(1, 0)
@@ -33,16 +33,16 @@ class RefreshTests(unittest.TestCase):
                 frame.shapes(layer).clear()
                 frame.shapes(layer).insert(pya.Box(0, 0, 30, 40))
                 library.refresh()
-                self.assertEqual(refresh_files(source_dir, root / 'fix', ''), 1)
+                self.assertEqual(refresh_files(source_dir.parent, root / 'fix', ''), 1)
                 self.assertEqual(source.read_bytes(), original)
                 result = pya.Layout()
-                result.read(str(root / 'fix/chip.gds'))
+                result.read(str(root / 'fix/submission/chip.gds'))
                 self.assertEqual(result.top_cell().bbox(), pya.Box(100, 200, 130, 240))
                 self.assertFalse(any(c.is_library_cell() for c in result.each_cell()))
                 # Read with the library unavailable to verify the new geometry was embedded.
                 library.delete()
                 result = pya.Layout()
-                result.read(str(root / 'fix/chip.gds'))
+                result.read(str(root / 'fix/submission/chip.gds'))
                 self.assertEqual(result.top_cell().bbox(), pya.Box(100, 200, 130, 240))
             finally:
                 if not library._destroyed():
@@ -58,8 +58,8 @@ class PolicyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.base = self.root / 'base'
-        self.base.mkdir()
+        self.base = self.root / 'base/submission'
+        self.base.mkdir(parents=True)
         self.libs = []
 
     def tearDown(self):
@@ -92,7 +92,7 @@ class PolicyTests(unittest.TestCase):
     def run_refresh(self, **kwargs):
         import json
         output = self.root / 'fix'
-        refresh_files(self.base, output, '', **kwargs)
+        refresh_files(self.base.parent, output, '', **kwargs)
         report = json.loads((output / 'library_replace_report.json').read_text())
         self.assertEqual(report['summary']['files_succeeded'], len(report['files']))
         self.assertTrue((output / 'library_replace_report.md').is_file())
@@ -136,7 +136,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(report['summary']['modified_cells'], 0)
         self.assertEqual(report['summary']['unchanged_replacements'], 1)
         self.assertEqual(report['summary']['xor_markers'], 0)
-        self.assertEqual(split_context(self.root / 'fix/chip.gds')[1], {})
+        self.assertEqual(split_context(self.root / 'fix/submission/chip.gds')[1], {})
 
     def test_missing_cell_is_preserved(self):
         old = self.library('policy_old')
@@ -164,7 +164,7 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             mapping_options(['A->B', 'A->C'])
         with self.assertRaises(ValueError):
-            refresh_files(self.base, self.root / 'fix', catalog={}, library_maps={'A': 'B'})
+            refresh_files(self.base.parent, self.root / 'fix', catalog={}, library_maps={'A': 'B'})
 
     def test_xor_fracturing_paths_multiple_tops_and_units(self):
         from update_gds_libraries import xor_report
@@ -199,7 +199,7 @@ class PolicyTests(unittest.TestCase):
         lib.layout().cell('FRAME').insert(pya.CellInstArray(child.cell_index(), pya.Trans()))
         report = self.run_refresh(catalog={'policy_deps': lib}, replace_plain=False,
                                   cell_maps={'FRAME': 'policy_deps/FRAME'})
-        output, _ = __import__('update_gds_libraries').read_plain(self.root / 'fix/chip.gds')
+        output, _ = __import__('update_gds_libraries').read_plain(self.root / 'fix/submission/chip.gds')
         self.assertEqual(output.cell('CHILD').bbox(), pya.Box(0, 0, 8, 8))
         self.assertTrue(any(r['output_cell'] != 'CHILD' for r in report['files'][0]['dependencies']))
 
@@ -255,7 +255,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(report['summary']['modified_cells'], 1)
         self.assertEqual(report['summary']['indirectly_affected_cells'], 0)
         self.assertEqual(report['summary']['xor_markers'], 0)
-        output, _ = read_plain(self.root / 'fix/chip.gds')
+        output, _ = read_plain(self.root / 'fix/submission/chip.gds')
         instance = next(output.cell('TOP').each_inst())
         self.assertEqual({(t.disp.x, t.disp.y) for t in instance.cell_inst.each_trans()},
                          {(x, y) for x in (100, 120) for y in (200, 230, 260)})
@@ -339,10 +339,10 @@ class PolicyTests(unittest.TestCase):
         decl.factor = 2
         lib.refresh()
         report = self.run_refresh(catalog={'policy_sizes': lib},
-                                  pcell_maps={'chip.gds:SIZE1$99': 'policy_sizes/SIZE1'})
+                                  pcell_maps={'submission/chip.gds:SIZE1$99': 'policy_sizes/SIZE1'})
         self.assertEqual(report['summary']['replaced_cells'], 3)
         self.assertEqual(report['pcell_usage'][0]['fully_replaced'], 1)
-        after, _ = read_plain(self.root / 'fix/chip.gds')
+        after, _ = read_plain(self.root / 'fix/submission/chip.gds')
         self.assertEqual(sorted(after.cell(i.cell_index).bbox().width() for i in after.cell('TOP').each_inst()), [20, 40, 60])
         with self.assertRaises(ValueError):
             pcell_mapping_options(['chip.gds:SIZE1->A/B', 'chip.gds:SIZE1$2->A/C'])
@@ -466,7 +466,7 @@ class PolicyTests(unittest.TestCase):
         parent.clear()
         parent.insert(pya.CellInstArray(new_variant, pya.Trans()))
         report = self.run_refresh(catalog={'policy_sizes': size_lib, 'parent_with_variant': parent_lib})
-        output, _ = read_plain(self.root / 'fix/chip.gds')
+        output, _ = read_plain(self.root / 'fix/submission/chip.gds')
         instances = list(output.cell('TOP').each_inst())
         untouched = next(i for i in instances if i.trans.disp.x == 100)
         self.assertEqual(output.cell(untouched.cell_index).bbox().width(), 10)
@@ -586,7 +586,7 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Conflicting --replace-cell'):
             self.run_refresh(catalog={'glob_first': first, 'glob_second': second}, cell_maps={
                 'FRAME$*': 'glob_first/FRAME', 'FRAME$2': 'glob_second/FRAME'})
-        self.assertFalse((self.root / 'fix/a.gds').exists())
+        self.assertFalse((self.root / 'fix/submission/a.gds').exists())
         self.assertFalse((self.root / 'fix/library_replace_report.json').exists())
 
 

@@ -32,7 +32,9 @@ def gds_inputs(path):
         return [path]
     if not path.is_dir():
         raise FileNotFoundError(f'Input is not a regular file or directory: {path}')
-    return sorted((p for p in path.iterdir() if p.is_file() and p.suffix.lower() == '.gds'), key=lambda p: p.name)
+    files = (p for directory in path.iterdir() if directory.is_dir()
+             for p in directory.iterdir() if p.is_file() and p.suffix.lower() == '.gds')
+    return sorted(files, key=lambda p: p.relative_to(path).as_posix())
 
 
 def aliases(first, second):
@@ -48,3 +50,14 @@ def protect_inputs(outputs, inputs):
         for source in inputs:
             if aliases(output, source):
                 raise ValueError(f'Output would overwrite input: {output}')
+
+
+def submission_path(source):
+    """Identify a selected GDS by submission directory and filename."""
+    source = Path(source)
+    return Path(source.parent.name) / source.name
+
+
+def report_destination(source, output_dir=None):
+    """Choose the per-file report stem, preserving the submission under a root."""
+    return Path(output_dir).resolve() / submission_path(source) if output_dir is not None else Path(source)

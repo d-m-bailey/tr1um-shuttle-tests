@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from input_selection import add_input_arguments, selected_input, gds_inputs, protect_inputs, aliases
+from input_selection import add_input_arguments, selected_input, gds_inputs, protect_inputs, aliases, submission_path, report_destination
 
 import argparse
 from dataclasses import dataclass
@@ -370,6 +370,7 @@ def parse_args() -> argparse.Namespace:
             "explicit GDS path overlaps."
         )
     )
+    parser.add_argument('--output-dir', type=Path, help='Report output root')
     add_input_arguments(parser, positional='gds')
     parser.add_argument(
         "--report",
@@ -406,25 +407,25 @@ def check_file(gds: Path, report: Path | None = None, lyrdb: Path | None = None)
     return 1 if findings else 0
 
 
-def check_files(input_path: Path, report: Path | None = None, lyrdb: Path | None = None) -> int:
+def check_files(input_path: Path, report: Path | None = None, lyrdb: Path | None = None, output_dir: Path | None = None) -> int:
     input_path = Path(input_path).resolve()
     files = gds_inputs(input_path)
     if input_path.is_dir() and (report is not None or lyrdb is not None):
         raise ValueError('--report and --lyrdb require a file input')
-    outputs = [p for gds in files for p in (report or gds.with_suffix('.collinear.txt'), lyrdb or gds.with_suffix('.collinear.lyrdb'))]
+    outputs = [p for gds in files for p in (report or report_destination(gds, output_dir).with_suffix('.collinear.txt'), lyrdb or report_destination(gds, output_dir).with_suffix('.collinear.lyrdb'))]
     protect_inputs(outputs, files)
     if len(outputs) == 2 and aliases(*outputs):
         raise ValueError('Text and KLayout reports must have distinct paths')
     failures = 0
-    for gds in files:
-        failures += check_file(gds, report, lyrdb)
+    for index, gds in enumerate(files):
+        failures += check_file(gds, outputs[2 * index], outputs[2 * index + 1])
     print(f'Checked {len(files)} GDS file(s); {failures} file(s) with violations.')
     return 1 if failures else 0
 
 
 def main() -> int:
     args = parse_args()
-    return check_files(args.gds, args.report, args.lyrdb)
+    return check_files(args.gds, args.report, args.lyrdb, args.output_dir)
 
 
 if __name__ == "__main__":

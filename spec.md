@@ -36,7 +36,8 @@ source manifest:
 
 ## File and directory input convention
 
-All workspace scripts support the following file/directory input interface.
+The scripts use the submission-directory layout and report-location rules
+below. Existing flat directories are not automatically migrated.
 
 Use `--input PATH` to select either one supported regular input file or an
 input directory. Retain existing positional inputs and directory flags as
@@ -48,11 +49,11 @@ before invoking external tools or replacing outputs.
 | Script | Directory input | Individual file input | Default input | Compatibility selector |
 | --- | --- | --- | --- | --- |
 | `copy_gdsii_drawing_files.py` | Project tree; recursively discover `manifest.json` | One manifest JSON or one drawing GDS | Current working directory | Optional `project_root` positional argument, also accepting a file |
-| `run_klayout_drc.py` | GDS files immediately inside the directory | One GDS | `./gds/base` | `--gds-dir` (directory only) |
-| `update_gds_libraries.py` | GDS files immediately inside the directory | One GDS | `./gds/base` | `--input-dir` (directory only) |
-| `convert_gds_to_mdp.py` | GDS files immediately inside the directory | One GDS | `./gds/fix` | `--input-dir` (directory only) |
-| `gds_merge.py` | Source GDS files immediately inside the directory | One source GDS to merge | `./gds/mdp` | `--gds-dir` / `-d` (directory only) |
-| `check_collinear_edges.py` | GDS files immediately inside the directory | One GDS | None; input required | Existing GDS positional argument, also accepting a directory |
+| `run_klayout_drc.py` | GDS files in immediate submission subdirectories | One GDS | `./gds/base` | `--gds-dir` (directory only) |
+| `update_gds_libraries.py` | GDS files in immediate submission subdirectories | One GDS | `./gds/base` | `--input-dir` (directory only) |
+| `convert_gds_to_mdp.py` | GDS files in immediate submission subdirectories | One GDS | `./gds/fix` | `--input-dir` (directory only) |
+| `gds_merge.py` | Source GDS files in immediate submission subdirectories | One source GDS to merge | `./gds/mdp` | `--gds-dir` / `-d` (directory only) |
+| `check_collinear_edges.py` | GDS files in immediate submission subdirectories | One GDS | None; input required | Existing GDS positional argument, also accepting a directory |
 | `update_libraries` helper | Same as library-update script | One GDS | `./gds/base` | Forward supported input selectors to the Python script |
 
 The aggregate positional argument to `gds_merge.py` remains a separate,
@@ -66,8 +67,11 @@ does not mean running over directories of aggregates, rules, or PDKs.
 - A file input processes exactly that file, without searching siblings. A
   selected manifest may intentionally identify multiple drawing files; only
   that manifest's entries are processed.
-- Directory discovery is nonrecursive and sorted by filename, except the
-  manifest-copy script's existing recursive manifest search. GDS suffix matching
+- For GDS processing, a directory input is a collection root. Discover files
+  matching `<input-dir>/<submission>/*.gds`: exactly one subdirectory level,
+  sorted by relative path. Do not process root-level GDS files or descend into
+  deeper directories. A direct file input remains valid at any depth. The
+  copy script retains its recursive manifest search. GDS suffix matching
   is case-insensitive, including `.GDS`; mask-data names may end in `.mdp.gds`.
   Direct manifest inputs must have a `.json` suffix, case-insensitively, and
   satisfy the existing manifest schema.
@@ -75,15 +79,19 @@ does not mean running over directories of aggregates, rules, or PDKs.
   directory arguments supplied through directory-only compatibility flags when
   they actually name files. Directory scans ignore unrelated files. Keep each
   script's existing behavior for invalid content and processing failures.
-- Preserve input basenames in output naming and use each script's existing
-  output directories or report locations. A single-file run does not modify
+- Preserve both submission-directory names and GDS basenames in output paths,
+  applying format-specific suffix changes. See the layout rules below. A single-file run does not modify
   other GDS files or their per-file reports. Reject output paths that alias an
   input through a symlink or hard link. The documented aggregate-in-place merge
   remains permitted, but its source input must not alias its aggregate output.
 - JSON/Markdown summaries describe only the selected run. Replace the summary
   pair at the configured destination; do not merge earlier results or include
-  stale reports from other files. For reports written beside inputs, use the
-  selected directory in directory mode and the file's parent in file mode.
+  stale reports from other files. For a single-file input, put generated MD/JSON
+  reports beside the selected input GDS, even if its processed GDS is written
+  elsewhere. For directory input, put run-level MD/JSON reports in the output
+  root, not in each submission directory. This rule applies to scripts that
+  already produce these formats; it does not add summaries to copy, conversion,
+  merge, or collinear checking. Explicit report-path overrides remain available.
 - An empty directory succeeds with zero processed inputs. Scripts with run
   summaries write zero totals; per-file-only scripts write no report files.
   A merge with no selected sources leaves the aggregate and output untouched.
@@ -93,12 +101,67 @@ does not mean running over directories of aggregates, rules, or PDKs.
 - Callable entry points must support the same file/directory selection as the
   CLI. Preserve existing directory-call compatibility when evolving signatures.
 
+### Submission directory layout and output routing
+
+The submission directory is the manifest's parent directory name when copying,
+and the selected GDS file's parent directory name when processing one file.
+In collection mode it is the immediate child directory of the input root.
+For example:
+
+```text
+../users/ord-1/manifest.json -> gds/base/ord-1/chip.gds
+../users/ord-2/manifest.json -> gds/base/ord-2/chip.gds
+
+gds/base/ord-1/chip.gds -> gds/fix/ord-1/chip.gds
+gds/base/ord-2/chip.gds -> gds/fix/ord-2/chip.gds
+gds/fix/ord-1/chip.gds  -> gds/mdp/ord-1/chip.mdp.gds
+```
+
+- Copy, library refresh, and conversion use their existing output-root defaults
+  (`gds/base`, `gds/fix`, and `gds/mdp`, respectively). Their GDS outputs always
+  go under `<output-root>/<submission>/`, including a single-file run. Create
+  missing directories. A library-refresh XOR report stays beside its output GDS.
+- DRC and collinear checking accept `--output-dir` as a report root. In directory
+  mode it defaults to the input collection root; per-file reports go to
+  `<output-root>/<submission>/<GDS-stem>.<report-suffix>`. In file mode,
+  per-file reports default to the input GDS's parent; if an output root is
+  explicitly supplied, use its `<submission>` subdirectory for per-file reports.
+  DRC's MD/JSON run summaries still follow the single-file rule above unless
+  `--summary` is explicitly provided.
+- Library refresh writes `library_replace_report.md` and `.json` in its output
+  root for collection runs, or beside the selected input GDS for file runs.
+  Thus a single-file refresh of `gds/base/ord-1/chip.gds` puts its run summaries
+  in `gds/base/ord-1/`, its output GDS in `gds/fix/ord-1/`, and its XOR report
+  in `gds/fix/ord-1/`. Do not overwrite the root's previous batch summaries in
+  single-file mode.
+- In every run summary, identify directory-mode inputs by their relative path,
+  such as `ord-1/chip.gds`, not basename alone. Include the submission identity
+  in file-mode records as well. Markdown per-file headings and JSON keys must
+  distinguish identical basenames in different submissions. Totals count files,
+  not unique basenames. Links to GDS/XOR reports must work from the summary's
+  actual location.
+- File-scoped PCell selectors use `submission/file.gds:BASE->LIBRARY/DECLARATION`
+  in directory mode. A bare filename is allowed only when it identifies exactly
+  one selected file; reject ambiguous selectors before any output is published.
+  In single-file mode the filename alone remains sufficient. Cell glob patterns
+  still apply independently to eligible cells in each selected file.
+- If manifests from different locations share the same parent-directory name,
+  their destination paths can still collide. Detect that before copying; never
+  silently merge distinct source files into the same destination path.
+- Existing flat directories are not automatically migrated or also scanned.
+  An input containing only root-level GDS files selects zero files in directory
+  mode; callers may select those files individually during migration.
+
 ### Input-selection validation
 
 For every script, test file mode without sibling discovery, directory mode,
 empty directories, invalid/missing paths, uppercase supported suffixes,
 compatibility selectors, conflicting selectors, and output/input aliases.
-Verify exact output names and selected-run summary counts. Include a copy run
+Verify exact output names and selected-run summary counts. Test two submission
+manifests referencing the same GDS basename, nested output preservation, one-level
+GDS discovery (root-level and deeper files excluded), same-basename JSON entries,
+single-file MD/JSON placement beside the input, batch summaries in the output
+root, ambiguous PCell selectors, and submission-aware ORD resolution. Include a copy run
 with one manifest, a direct GDS copy, a merge updating only one mapped ORD,
 and a multi-file collinear run with findings in more than one file. Verify
 that `update_libraries` forwards selectors without adding a conflicting default.
@@ -141,12 +204,18 @@ Copy every GDSII drawing file named by a `gdsiiDrawingFiles` field in a
   creates the destination directory or copies any file.
 - Every source file is copied with metadata preservation equivalent to
   `shutil.copy2`.
-- Output names use only the source path basename, so all files are placed
-  directly in the destination directory.
+- Copy each manifest-listed GDS to
+  `<destination>/<manifest-parent-directory-name>/<source-basename>`.
+  Direct-GDS mode uses the source parent directory name as the submission.
+  For example, `../users/ord-1/manifest.json` listing `chip.gds` produces
+  `gds/base/ord-1/chip.gds`. A manifest may list several drawings; all belong
+  to that manifest's submission directory.
 - Existing destination files may be replaced when they refer to the same
   source path, making repeated runs idempotent.
-- If two different source files would produce the same destination basename,
-  the script must fail instead of overwriting either file.
+- Identical GDS basenames in different submission directories are valid.
+  If two different sources would produce the same full destination path,
+  fail before copying anything. Repeated references to the same source and
+  destination are deduplicated.
 - Manifests found inside the destination directory are ignored.
 - A manifest-listed drawing path must resolve to a file within the effective
   project root; absolute paths and paths that escape that root are invalid.
@@ -202,16 +271,18 @@ database beside the input file in `.lyrdb` format.
 - The script invokes KLayout in batch mode with the selected rule file.
 - Each invocation receives the rule variables `input` and `report`.
 - The report path is the input basename with its suffix changed to `.lyrdb`.
-- Reports are written beside each selected GDS; existing reports may be
-  replaced. In file mode, no sibling GDS files are checked.
+- Per-file DRC reports follow the submission-directory routing above;
+  `--output-dir` defaults to the input collection root in directory mode.
+  In file mode, no sibling GDS files are checked.
 - After all DRC runs succeed, the script writes a JSON summary to
-  `--summary`, or to `<input-directory>/drc_summary.json` when `--summary` is omitted.
-- Here, `input-directory` means the selected directory or the selected file's
-  parent. The summary contains one entry per selected GDS filename. Each entry includes the
+  `--summary`, or to `<summary-directory>/drc_summary.json` when `--summary` is omitted.
+- Here, `summary-directory` means the output root for a directory run or the
+  selected input file's parent for a file run. The summary contains one entry
+  per selected GDS, keyed by submission-relative path rather than basename. Each entry includes the
   report filename, total violation count, and a mapping of rule category names
   to violation counts.
 - A human-readable Markdown summary is also written alongside the JSON,
-  replacing its suffix with `.md` (default: `<input-directory>/drc_summary.md`). If
+  replacing its suffix with `.md` (default: `<summary-directory>/drc_summary.md`). If
   the JSON destination already ends in `.md`, append `.md` to avoid overwriting it.
 - The Markdown report lists each chip by GDS filename with its error count
   and number of rules with errors, followed by per-chip rule counts. Chips
@@ -258,10 +329,10 @@ not bypass the replacement policy or corrupt the before snapshot.
 - `--input PATH` selects a GDS file or directory and defaults to `./gds/base`;
   `--output-dir` defaults to `./gds/fix`. Retain `--input-dir` as a mutually
   exclusive directory-only selector. Process only the selected file in file
-  mode; in directory mode, process regular `.gds` files, case-insensitively,
-  in filename order without descending into subdirectories.
+  mode; in directory mode, process `<input-dir>/<submission>/*.gds`,
+  case-insensitively, sorted by relative path.
 - Record the resolved input path and its file/directory type in the run
-  configuration. PCell selectors continue to use input basenames.
+  configuration. PCell selectors follow the submission-qualified rules above.
 - `--pdk-root` selects the current PDK checkout, defaulting to `PDK_ROOT`.
   One is required. Load the PDK's
   `libs.tech/klayout/tech/pymacros/TR-1um_libraries.lym` as trusted local code
@@ -347,7 +418,8 @@ PCell declaration name, and the complete parameter set, not generated suffixes:
   base declaration. Ignore trailing `$<digits>` suffixes on the source selector
   and source PCell names when matching. A selector for `via_1` or `via_1$3`
   therefore selects all variants of that base in the specified file. Use the
-  exact input basename; no wildcards or selection of every PCell in a library.
+  exact submission-qualified input path (or an unambiguous basename); no
+  wildcards or selection of every PCell in a library.
 - Replacement geometry must be generated from the destination's registered
   PCell base declaration, using each source variant's own saved parameters.
   Never copy geometry from an already generated PCell instantiation as the
@@ -460,8 +532,8 @@ Preserve input files and output basenames. Create the output directory if
 needed; in directory mode reject identical input/output directories, and in
 both modes reject output aliases of input files. Existing output GDS and generated reports may be replaced. Rerunning
 can overwrite manual corrections in `gds/fix`. A single-file run replaces only
-its GDS/XOR pair and the two run summaries; the summaries contain only that
-file's results.
+its submission's GDS/XOR pair and the two run summaries beside the input
+GDS; the summaries contain only that file's results.
 
 Preserve top-cell names, instance placement, transformations, arrays, database
 units, and unaffected design data. Replacements adopt the destination cell's
@@ -522,7 +594,7 @@ from geometric XOR.
 ### JSON and Markdown replacement reports
 
 Write `library_replace_report.json` and `library_replace_report.md` in the
-output directory. Both represent the same run and information. Use a versioned
+output root for a directory run or beside the selected input GDS for a file run. Both represent the same run and information. Use a versioned
 JSON schema (`schema_version: 2`) with run configuration, current library
 catalog/source paths, applied mappings, per-file records, and a final summary.
 The Markdown version presents per-file results first and overall totals last.
@@ -750,7 +822,8 @@ for IP62 processing, writing the converted files to `gds/mdp`.
 - Input GDS suffixes are matched case-insensitively. Directory mode scans only
   immediate files; file mode converts only the specified GDS.
 - Input files are processed in lexicographic filename order.
-- Each selected GDS is converted to a corresponding GDS in `--output-dir`.
+- Each selected GDS is converted to a corresponding GDS in
+  `<output-dir>/<submission>/`.
 - The output keeps the input basename and appends the `.mdp.gds` suffix.
 - The destination directory is created if it does not exist.
 - Existing output files may be replaced by a repeated conversion.
@@ -810,11 +883,17 @@ pre-MDP aggregate variant that preserves the original fixed-design hierarchy.
 - `--input PATH` selects one source GDS or a source directory, defaulting to
   `gds/mdp`. Retain `--gds-dir` / `-d` as a mutually exclusive directory-only
   selector. The aggregate positional argument remains a separate file input.
-- In file mode, resolve the selected filename against the existing ORD mapping
-  and process only that ORD entry. Unselected entries are skipped without
-  missing-source warnings. Reject an unmapped filename or a filename mapping
-  to multiple ORD entries before modifying the aggregate. Preserve the existing
-  plain-GDS versus `.mdp.gds` mapping conventions.
+- Resolve a source by submission directory and filename, never basename alone.
+  Match the submission directory to the manifest `orderId`, case-insensitively
+  and treating hyphens/underscores equivalently. Select the mapped drawing file
+  within that submission; preserve plain-GDS versus `.mdp.gds` conventions.
+  Use existing filename mappings only when they identify a unique selected
+  source/ORD pair. Multiple drawings within one submission require an explicit
+  mapping or single-file selection; never choose the first file arbitrarily.
+- File mode processes only that source's uniquely mapped ORD. Unselected entries
+  are skipped without missing-source warnings. Reject an unmapped or ambiguous
+  selection before modifying the aggregate. Directory-mode merge continues to
+  report unresolved mappings while processing independent valid entries.
 - Reject a source file that aliases the aggregate input/output. Directory mode
   must also exclude the aggregate input/output from source discovery.
 - `--manifest` selects the project manifest containing the aggregate ORD to
@@ -833,7 +912,7 @@ Each user submission contributes an entry like:
 - `orderId`: a submission ORD such as `ORD-260530-005051-01`
 - `gdsTopCell`: the aggregate cell name such as `ORD_260530_005051_01`
 
-The source directory may contain files with ordinary `.gds` names, not
+Submission subdirectories may contain files with ordinary `.gds` names, not
 necessarily `.mdp.gds` names. The merge logic therefore maps a manifest ORD to
 its corresponding local GDS filename by a known mapping such as:
 
@@ -933,8 +1012,9 @@ The program is `check_collinear_edges.py`. It is independent of
 - `--input PATH` accepts one readable GDS file or a directory. The existing
   positional GDS argument remains supported and also accepts a directory;
   supplying both is an error. One input selector is required.
-- Directory mode checks immediate regular `.gds` files, case-insensitively,
-  in filename order, with a fresh layout and separate report pair per file.
+- Directory mode checks `<input-dir>/<submission>/*.gds`, case-insensitively,
+  sorted by relative path, with a fresh layout and separate report pair per file.
+  Per-file reports follow the `--output-dir` routing above.
 - Every cell in the GDS layout is checked.
 - Cell-instance transforms are not applied; polygons are checked in each cell's
   local coordinate system.
@@ -1204,13 +1284,14 @@ and save the resulting reports and summary in `gds/mdp`.
   drawing-layer DRC.
 - Each invocation receives the rule variables `input` and `report`.
 - The report path is the input basename with its suffix changed to `.lyrdb`.
-- Reports are written beside the selected mask-data files; existing reports
+- Reports follow the DRC submission-directory output routing; existing reports
   may be replaced.
 - After all DRC runs succeed, the runner writes a JSON summary to
   `gds/mdp/drc_summary.json` and a human-readable summary to
   `gds/mdp/drc_summary.md`, using the same per-chip and total summary format
   as the drawing-layer DRC runner. For a non-default input location, use the
-  selected directory or file's parent, or the explicit `--summary` destination.
+  output root (directory mode) or input file's parent (file mode), or the
+  explicit `--summary` destination.
   A single-file run summarizes only that file.
 - A KLayout failure stops the run, prevents the summary from being written,
   and propagates a non-zero failure.
@@ -1234,31 +1315,31 @@ python3 copy_gdsii_drawing_files.py --input /path/to/submission/chip.gds --desti
 
 # Drawing-layer DRC.
 python3 run_klayout_drc.py --input gds/base
-python3 run_klayout_drc.py --input gds/base/tr_1um_ZEP.gds
+python3 run_klayout_drc.py --input gds/base/ORD-260820-054538-01/tr_1um_ZEP.gds
 
 # Library refresh.
 .venv/bin/python update_gds_libraries.py --input gds/base --pdk-root /Users/kanobailey/TR-1um-prod
-.venv/bin/python update_gds_libraries.py --input gds/base/tr_1um_ZEP.gds --pdk-root /Users/kanobailey/TR-1um-prod
+.venv/bin/python update_gds_libraries.py --input gds/base/ORD-260820-054538-01/tr_1um_ZEP.gds --pdk-root /Users/kanobailey/TR-1um-prod
 
 # MDP conversion (PDK_ROOT supplies the converter/rule defaults).
 .venv/bin/python convert_gds_to_mdp.py --input gds/fix
-.venv/bin/python convert_gds_to_mdp.py --input gds/fix/tr_1um_ZEP.gds
+.venv/bin/python convert_gds_to_mdp.py --input gds/fix/ORD-260820-054538-01/tr_1um_ZEP.gds
 
 # Merge sources into one aggregate.
 .venv/bin/python gds_merge.py ../project/ALL_GDSII_MDP.gds --input gds/mdp
-.venv/bin/python gds_merge.py ../project/ALL_GDSII_MDP.gds --input gds/mdp/tr_1um_ZEP.mdp.gds
+.venv/bin/python gds_merge.py ../project/ALL_GDSII_MDP.gds --input gds/mdp/ORD-260820-054538-01/tr_1um_ZEP.mdp.gds
 
 # Collinear checks, with per-file reports.
 .venv/bin/python check_collinear_edges.py --input gds/fix
-.venv/bin/python check_collinear_edges.py --input gds/fix/tr_1um_ZEP.gds
+.venv/bin/python check_collinear_edges.py --input gds/fix/ORD-260820-054538-01/tr_1um_ZEP.gds
 
 # Mask-layer DRC.
 python3 run_klayout_drc.py --input gds/mdp --rule-name run_IP63.drc
-python3 run_klayout_drc.py --input gds/mdp/tr_1um_ZEP.mdp.gds --rule-name run_IP63.drc
+python3 run_klayout_drc.py --input gds/mdp/ORD-260820-054538-01/tr_1um_ZEP.mdp.gds --rule-name run_IP63.drc
 
 # Existing helper, retaining its configured PDK and library mapping.
 zsh update_libraries --input gds/base
-zsh update_libraries --input gds/base/tr_1um_ZEP.gds
+zsh update_libraries --input gds/base/ORD-260820-054538-01/tr_1um_ZEP.gds
 ```
 
 ### `update_libraries` helper behavior

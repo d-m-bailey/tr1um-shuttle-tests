@@ -42,7 +42,7 @@ def copy_drawing_files(project_root: Path, destination: Path | None = None) -> i
     destination = (destination or project_root / "gds" / "base").resolve()
     copies: dict[Path, Path] = {}
     if selected.is_file() and selected.suffix.lower() == '.gds':
-        copies[destination / selected.name] = selected
+        copies[destination / selected.parent.name / selected.name] = selected
         manifests = []
     else:
         manifests = [selected] if selected.is_file() else sorted(project_root.rglob(MANIFEST_NAME))
@@ -75,7 +75,7 @@ def copy_drawing_files(project_root: Path, destination: Path | None = None) -> i
                     f"Drawing file path escapes project root: {manifest_path}: {name}"
                 )
 
-            target = destination / Path(name).name
+            target = destination / manifest_path.parent.name / Path(name).name
 
             if not source.is_file():
                 raise FileNotFoundError(f"Drawing file not found: {source}")
@@ -92,6 +92,7 @@ def copy_drawing_files(project_root: Path, destination: Path | None = None) -> i
     protect_inputs(copies.keys(), [*copies.values(), *manifests])
     destination.mkdir(parents=True, exist_ok=True)
     for target, source in copies.items():
+        target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target)
         print(f"Copied {source} -> {target}")
 
