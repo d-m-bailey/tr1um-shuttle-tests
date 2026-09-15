@@ -313,7 +313,20 @@ PCell declaration name, and the complete parameter set, not generated suffixes:
 Inspect every original non-library cell, including top cells, against the
 current static library cell catalog using an exact cell-name match. Report all
 candidates as `LIBRARY/CELL`, whether replacement is enabled or not. A name
-match is a candidate, not evidence of geometric equivalence. Do not infer
+match is initially a candidate, not evidence of geometric equivalence. If a
+non-library cell has same-name candidates in multiple libraries, compare its
+recursive filled geometry with each candidate, per layer/datatype, in cell-local
+physical coordinates. Apply instance transforms/arrays, normalize database units
+on an exact common grid, and use KLayout region XOR so equivalent polygon
+fracturing matches. Include polygon, box, and path geometry; text and properties
+are not part of this geometric match. Do not select a candidate using a rounded
+or unrepresentable comparison.
+
+If exactly one candidate matches, retain only that library/cell in the candidate
+list in both JSON and Markdown. If zero or multiple candidates match, retain the
+full original candidate list. With `--replace-non-library`, a uniquely matching
+candidate is eligible for replacement; without it, narrowing changes reporting
+only. Explicit cell mappings continue to take precedence. Do not infer
 PCell parameters from plain geometry. Cells known from saved metadata to be
 unresolved library references are not classified as non-library cells. PCells
 with no library are also excluded; handle them under the PCell policy above.
@@ -401,7 +414,12 @@ output directory. Both represent the same run and information. Use a versioned
 JSON schema (`schema_version: 2`) with run configuration, current library
 catalog/source paths, applied mappings, per-file records, and a final summary.
 The Markdown version presents per-file results first and overall totals last.
-Use deterministic filename, library, cell, and layer ordering. PCell
+Use deterministic filename, library, cell, and layer ordering. In Markdown
+table cells, separate multiple cell names or library/cell candidates with `<br>`
+line breaks rather than commas. Escape each name before joining so the breaks
+render correctly; JSON retains arrays. Apply the same `<br>` separation to
+standalone modified, added, removed, and indirectly affected cell lists, rather
+than separating their names with commas. PCell
 reporting follows the base-name selection and detail restrictions above.
 
 For unavailable-library warnings, emit at most one warning per original
@@ -524,7 +542,7 @@ Indirectly affected cells: TOP (descendant geometry changed).
 
 | Original library | Available | Base cells | Used bases | Selected bases | Fully replaced | Partially replaced | Preserved | Unresolved selected |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| TR-1um | true | res_poly, via_1 | 2 | 0 | 0 | 0 | 2 | 0 |
+| TR-1um | true | res_poly<br>via_1 | 2 | 0 | 0 | 0 | 2 | 0 |
 | none | n/a | cont_g | 1 | 0 | 0 | 0 | 1 | 0 |
 
 ### Geometric XOR
@@ -557,7 +575,7 @@ Report: example_xor.lyrdb
 
 | Original library | Available | Base cells | Used bases | Selected bases | Fully replaced | Partially replaced | Preserved | Unresolved selected |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| TR-1um | true | res_poly, via_1 | 2 | 0 | 0 | 0 | 2 | 0 |
+| TR-1um | true | res_poly<br>via_1 | 2 | 0 | 0 | 0 | 2 | 0 |
 | none | n/a | cont_g | 1 | 0 | 0 | 0 | 1 | 0 |
 
 ```
@@ -577,6 +595,9 @@ unique/ambiguous plain-cell candidates and explicit
 selection, dependency collisions, instance transforms/arrays, unchanged
 replacements, and complete change accounting. Verify input preservation,
 context-free outputs, report parity/totals, empty inputs, and failure handling.
+Test unique, multiple, and absent geometric matches among same-name library
+candidates, including hierarchy, database units, and polygon fracturing. Verify
+that Markdown table lists render escaped names separated by `<br>` breaks.
 XOR tests must demonstrate that old embedded geometry remains the before
 snapshot despite loaded newer libraries, that equivalent polygon fracturing
 produces no differences, and that actual changes produce correctly positioned

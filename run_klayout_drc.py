@@ -100,6 +100,7 @@ def run_drc(
     klayout: str = "klayout",
     rule_name: str = DEFAULT_RULE_NAME,
     summary_path: Path | None = None,
+    skip_warnings: bool = False,
 ) -> int:
     """Run the DRC rule for every GDS file and return the number processed."""
     gds_dir = gds_dir.resolve()
@@ -128,6 +129,8 @@ def run_drc(
             f"input={gds_path}",
             "-rd",
             f"report={report_path}",
+            "-rd",
+            f"skip_warnings={'true' if skip_warnings else 'false'}",
         ]
         print(f"Running DRC: {gds_path.name} -> {report_path.name}")
         subprocess.run(command, check=True)
@@ -170,6 +173,11 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         help=f"Summary JSON path (default: GDS_DIR/{DEFAULT_SUMMARY_NAME}); also writes a sibling .md summary",
     )
+    parser.add_argument(
+        "--skip-warnings",
+        action="store_true",
+        help="Disable DRC rules whose output category starts with 'Warning:'",
+    )
     return parser.parse_args()
 
 
@@ -181,6 +189,7 @@ def main() -> None:
         args.klayout,
         args.rule_name,
         args.summary,
+        args.skip_warnings,
     )
 
 

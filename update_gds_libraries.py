@@ -168,6 +168,43 @@ def static_candidates(catalog, name):
             and not known_pcell_base(name, catalog)]
 
 
+def layouts_match(first, second):
+    """Compare filled geometry per layer in cell-local physical coordinates."""
+    layouts = (first.layout(), second.layout())
+    units = [Fraction(str(layout.dbu)) for layout in layouts]
+    denominator = lcm(*(unit.denominator for unit in units))
+    grid = Fraction(gcd(*(int(unit * denominator) for unit in units)), denominator)
+    layers = sorted({(layout.get_info(i).layer, layout.get_info(i).datatype)
+                     for layout in layouts for i in layout.layer_indices()})
+    for layer, datatype in layers:
+        regions = []
+        for cell, layout, unit in zip((first, second), layouts, units):
+            index = layout.find_layer(layer, datatype)
+            region = pya.Region(cell.begin_shapes_rec(index)) if index is not None else pya.Region()
+            factor = int(unit / grid)
+            box = region.bbox()
+            if not box.empty() and max(abs(v) for v in (box.left, box.right, box.top, box.bottom)) * factor >= 2**31:
+                # An unrepresentable comparison must never select a candidate.
+                return False
+            region.transform(pya.ICplxTrans(factor, 0, False, 0, 0))
+            region.merge()
+            regions.append(region)
+        if not (regions[0] ^ regions[1]).is_empty():
+            return False
+    return True
+
+
+def narrow_layout_candidates(cell, candidates, catalog):
+    if len(candidates) < 2:
+        return candidates
+    matches = []
+    for candidate in candidates:
+        library, name = candidate.split('/', 1)
+        if layouts_match(cell, catalog[library].layout().cell(name)):
+            matches.append(candidate)
+    return matches if len(matches) == 1 else candidates
+
+
 def pcell_base(name):
     return re.sub(r'(?:\$[0-9]+)+$', '', name)
 
@@ -552,14 +589,16 @@ def process_file(source, output, catalog, library_maps, cell_maps, replace_plain
     for cell in sorted(before.each_cell(), key=lambda c: c.name):
         if cell.name in identities:
             continue
-        candidates = static_candidates(catalog, cell.name)
+        named_candidates = static_candidates(catalog, cell.name)
+        candidates = narrow_layout_candidates(cell, named_candidates, catalog)
+        layout_matched = len(named_candidates) > 1 and len(candidates) == 1
         explicit = cell_maps.get(cell.name)
         if not candidates and not explicit:
             continue
         target = explicit or (candidates[0] if replace_plain and len(candidates) == 1 else None)
         record = dict(local_cell=cell.name, candidates=candidates, selected=target,
                       action='replaced' if target else 'preserved',
-                      reason='explicit-cell-mapping' if explicit else 'unique-name' if target else 'ambiguous' if len(candidates) > 1 else 'replacement-disabled')
+                      reason='explicit-cell-mapping' if explicit else 'unique-layout-match' if layout_matched else 'unique-name' if target else 'ambiguous' if len(candidates) > 1 else 'replacement-disabled')
         result['non_library_candidates'].append(record)
         if explicit:
             result['used_cell_mappings'].append(cell.name)
@@ -675,6 +714,8 @@ def totals(files):
 
 def markdown_report(report):
     def esc(value):
+        if isinstance(value, (list, tuple)):
+            return '<br>'.join(esc(item) for item in value)
         value = str(value).lower() if isinstance(value, bool) else value
         return str(value).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('|', '&#124;').replace('\n', ' ').replace('`', '&#96;').replace('_', '&#95;')
     lines = ['# Library replacement report', '', f"Schema version: {report['schema_version']}", '',
@@ -686,7 +727,7 @@ def markdown_report(report):
     def usage_table(rows):
         table(['Library', 'Available', 'Base cells', 'Used bases', 'Selected bases', 'Fully replaced', 'Partially replaced', 'Preserved', 'Unresolved selected'],
               [(r['library'] if r['library'] is not None else 'none', r['available'] if r['available'] is not None else 'n/a',
-                ', '.join(r['base_cells']), r['used'], r['selected'], r['fully_replaced'], r['partially_replaced'], r['preserved'], r['unresolved_selected']) for r in rows])
+                r['base_cells'], r['used'], r['selected'], r['fully_replaced'], r['partially_replaced'], r['preserved'], r['unresolved_selected']) for r in rows])
     for file in report['files']:
         lines.extend(['', f"## {esc(Path(file['input']).name)} — {file['status']}", '',
                       f"Input: {esc(file['input'])}", '', f"Output: {esc(file['output'])}", '',
@@ -702,18 +743,18 @@ def markdown_report(report):
               [(r['local_cell'], f"{r['original_library']}/{r['original_cell']}",
                 f"{r['destination_library']}/{r['destination_cell']}", r['reason'], r['modified']) for r in file.get('replacements', [])])
         for kind, cells in file.get('changes', {}).items():
-            lines.extend(['', f"### {kind.replace('_', ' ').title()} cells", '', ', '.join(esc(c) for c in cells) or 'None.'])
+            lines.extend(['', f"### {kind.replace('_', ' ').title()} cells", '', '<br>'.join(esc(c) for c in cells) or 'None.'])
         lines.extend(['', '### Imported dependencies'])
         table(['Source cell', 'Output cell'], [(r['source_cell'], r['output_cell']) for r in file.get('dependencies', [])])
         issues = file.get('library_issues', [])
         for lib in sorted({r['original_library'] or '(unknown)' for r in issues}):
             lines.extend(['', f'### Unavailable or non-matching library: {esc(lib)}'])
             table(['Local cell', 'Saved cell', 'Available', 'Candidates', 'Action', 'Reason'],
-                  [(r['local_cell'], r['saved_cell'], r['available'], ', '.join(r['candidates']), r['action'], r['reason'])
+                  [(r['local_cell'], r['saved_cell'], r['available'], r['candidates'], r['action'], r['reason'])
                    for r in issues if (r['original_library'] or '(unknown)') == lib])
         lines.extend(['', '### Non-library candidates'])
         table(['Cell', 'Candidates', 'Selected', 'Action', 'Reason'],
-              [(r['local_cell'], ', '.join(r['candidates']), r['selected'], r['action'], r['reason']) for r in file.get('non_library_candidates', [])])
+              [(r['local_cell'], r['candidates'], r['selected'], r['action'], r['reason']) for r in file.get('non_library_candidates', [])])
         lines.extend(['', '### PCell variants used by refreshed parents'])
         table(['Library', 'Base cell', 'Created variants', 'Reused variants', 'Created from embedded data'],
               [(r['library'] or 'none', r['base_cell'], r['created'], r['reused'], r['embedded_without_parameters']) for r in file.get('pcell_dependency_variants', [])])
