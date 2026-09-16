@@ -497,6 +497,7 @@ class PolicyTests(unittest.TestCase):
         report = self.run_refresh(catalog=catalog)
         record = report['files'][0]['non_library_candidates'][0]
         self.assertEqual(record['candidates'], ['matching_library/FRAME'])
+        self.assertEqual(record['candidate_comparisons'], {'matching_library/FRAME': {'modified': False}})
         self.assertEqual(record['action'], 'preserved')
         report = self.run_refresh(catalog=catalog, replace_plain=True)
         self.assertEqual(report['summary']['replaced_cells'], 1)
@@ -513,11 +514,29 @@ class PolicyTests(unittest.TestCase):
                 cell.clear()
                 cell.shapes(lib.layout().layer(1, 0)).insert(pya.Box(0, 0, width, 10))
             report = self.run_refresh(catalog=catalog, replace_plain=True)
-            self.assertEqual(len(report['files'][0]['non_library_candidates'][0]['candidates']), 2)
+            record = report['files'][0]['non_library_candidates'][0]
+            self.assertEqual(len(record['candidates']), 2)
+            self.assertEqual([item['modified'] for item in record['candidate_comparisons'].values()], [width != 10, width != 10])
             self.assertEqual(report['summary']['replaced_cells'], 0)
             md = (self.root / 'fix/library_replace_report.md').read_text()
             self.assertIn('candidate&#95;one/FRAME<br>candidate&#95;two/FRAME', md)
             self.assertNotIn('&lt;br&gt;', md)
+            value = str(width != 10).lower()
+            self.assertIn(f'{value}<br>{value}', md)
+
+    def test_single_candidate_comparison_without_replacement(self):
+        self.submission()
+        library = self.library('single_candidate', 10)
+        for width in (10, 30):
+            cell = library.layout().cell('FRAME')
+            cell.clear()
+            cell.shapes(library.layout().layer(1, 0)).insert(pya.Box(0, 0, width, 10))
+            report = self.run_refresh(catalog={'single_candidate': library})
+            record = report['files'][0]['non_library_candidates'][0]
+            self.assertEqual(record['candidate_comparisons']['single_candidate/FRAME']['modified'], width != 10)
+            self.assertEqual(record['action'], 'preserved')
+            self.assertEqual(report['summary']['modified_cells'], 0)
+            self.assertEqual(report['summary']['replaced_cells'], 0)
 
     def test_layout_match_handles_hierarchy_units_and_fracturing(self):
         from update_gds_libraries import layouts_match
@@ -592,3 +611,44 @@ class PolicyTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class CandidateDataTests(unittest.TestCase):
+    def pair(self):
+        first, second = pya.Layout(), pya.Layout()
+        first.dbu, second.dbu = 0.001, 0.002
+        cells = []
+        for layout, scale, suffix in ((first, 2, '$2'), (second, 1, '$99')):
+            top = layout.create_cell('TOP' + suffix)
+            child = layout.create_cell('CHILD' + suffix)
+            child.shapes(layout.layer(1, 0)).insert(pya.Box(0, 0, 10 * scale, 10 * scale))
+            top.insert(pya.CellInstArray(child.cell_index(), pya.Trans(20 * scale, 0)))
+            cells.append(top)
+        return first, second, cells
+
+    def test_units_names_and_descendant_data(self):
+        from update_gds_libraries import candidate_data_comparison
+        first, second, cells = self.pair()
+        self.assertEqual(candidate_data_comparison(*cells), {'modified': False})
+        second.cell('CHILD$99').set_property('changed', 'yes')
+        self.assertEqual(candidate_data_comparison(*cells), {'modified': True})
+
+    def test_text_and_shape_properties_are_data(self):
+        from update_gds_libraries import candidate_data_comparison, layouts_match
+        first, second, cells = self.pair()
+        cells[1].shapes(second.layer(1, 0)).insert(pya.Text('label', pya.Trans()))
+        self.assertTrue(layouts_match(*cells))
+        self.assertTrue(candidate_data_comparison(*cells)['modified'])
+        cells[1].shapes(second.layer(1, 0)).clear()
+        shape = next(second.cell('CHILD$99').shapes(second.layer(1, 0)).each())
+        shape.set_property('tag', 'different')
+        self.assertTrue(candidate_data_comparison(*cells)['modified'])
+
+    def test_unrepresentable_and_missing_comparisons_are_unknown(self):
+        from update_gds_libraries import candidate_data_comparison
+        first, second, cells = self.pair()
+        second.dbu = 1000000
+        result = candidate_data_comparison(*cells)
+        self.assertIsNone(result['modified'])
+        self.assertIn('exact comparison grid', result['reason'])
+        self.assertIsNone(candidate_data_comparison(cells[0], None)['modified'])

@@ -88,7 +88,8 @@ does not mean running over directories of aggregates, rules, or PDKs.
   pair at the configured destination; do not merge earlier results or include
   stale reports from other files. For a single-file input, put generated MD/JSON
   reports beside the selected input GDS, even if its processed GDS is written
-  elsewhere. For directory input, put run-level MD/JSON reports in the output
+  elsewhere, except library refresh, which always writes summaries in its
+  output root. For directory input, put run-level MD/JSON reports in the output
   root, not in each submission directory. This rule applies to scripts that
   already produce these formats; it does not add summaries to copy, conversion,
   merge, or collinear checking. Explicit report-path overrides remain available.
@@ -129,11 +130,11 @@ gds/fix/ord-1/chip.gds  -> gds/mdp/ord-1/chip.mdp.gds
   DRC's MD/JSON run summaries still follow the single-file rule above unless
   `--summary` is explicitly provided.
 - Library refresh writes `library_replace_report.md` and `.json` in its output
-  root for collection runs, or beside the selected input GDS for file runs.
+  root for both collection and single-file runs.
   Thus a single-file refresh of `gds/base/ord-1/chip.gds` puts its run summaries
-  in `gds/base/ord-1/`, its output GDS in `gds/fix/ord-1/`, and its XOR report
-  in `gds/fix/ord-1/`. Do not overwrite the root's previous batch summaries in
-  single-file mode.
+  in `gds/fix/`, its output GDS in `gds/fix/ord-1/`, and its XOR report
+  in `gds/fix/ord-1/`. Single-file summaries replace any previous summaries
+  in that output root and contain only the selected file's results.
 - In every run summary, identify directory-mode inputs by their relative path,
   such as `ord-1/chip.gds`, not basename alone. Include the submission identity
   in file-mode records as well. Markdown per-file headings and JSON keys must
@@ -160,7 +161,8 @@ compatibility selectors, conflicting selectors, and output/input aliases.
 Verify exact output names and selected-run summary counts. Test two submission
 manifests referencing the same GDS basename, nested output preservation, one-level
 GDS discovery (root-level and deeper files excluded), same-basename JSON entries,
-single-file MD/JSON placement beside the input, batch summaries in the output
+single-file DRC MD/JSON placement beside the input, library summaries always
+in the output root, batch summaries in the output
 root, ambiguous PCell selectors, and submission-aware ORD resolution. Include a copy run
 with one manifest, a direct GDS copy, a merge updating only one mapped ORD,
 and a multi-file collinear run with findings in more than one file. Verify
@@ -494,6 +496,41 @@ PCell parameters from plain geometry. Cells known from saved metadata to be
 unresolved library references are not classified as non-library cells. PCells
 with no library are also excluded; handle them under the PCell policy above.
 
+#### Candidate data comparison
+
+For every reported non-library candidate, compare the original cell's data
+with the current library candidate, even when there is only one candidate or
+replacement is disabled. Add a **Modified** column to the non-library candidate
+table. This column describes whether the candidate's data differs from the
+original, not whether a replacement was performed:
+
+- `false`: the compared data is the same.
+- `true`: the compared data differs.
+- `unknown`: comparison could not be completed reliably; report the reason.
+
+Use the same data scope as replacement-action modification reporting: shapes,
+text, properties, and instances, ignoring library context metadata. Normalize
+database units and local cell identities so a `$` suffix or renamed dependency
+alone does not imply a change. Compare referenced cell data as well, so changed
+descendant contents are not hidden by identical instance records. Preserve the
+distinction between local-definition changes and indirectly affected cells in
+the actual replacement results. An unavailable or unrepresentable comparison
+must not be reported as unchanged.
+
+Keep the existing geometry-only candidate narrowing rule above. Geometric
+equivalence alone does not establish data equality: for example, different text
+or properties can yield `Modified: true` despite empty geometry XOR. Candidate
+comparison does not authorize replacement or contribute to actual modified-cell
+or replacement totals. Replacement-action `modified` continues to describe the
+actual saved result.
+
+In JSON, retain the existing `candidates` list and add `candidate_comparisons`,
+keyed by each reported `LIBRARY/CELL`, with `modified` (`true`, `false`, or `null`)
+and a `reason` when the value is `null`. In Markdown, align one Modified value
+with each candidate in list order, using `<br>` between entries in both columns.
+Show an unknown comparison's reason alongside its value. These comparisons use
+the original input data, before any replacements in the run.
+
 - Default: report candidates and preserve non-library cells.
 - `--replace-non-library` enables replacement when there is exactly one
   matching static library cell. Ambiguous matches remain unchanged and are
@@ -532,8 +569,8 @@ Preserve input files and output basenames. Create the output directory if
 needed; in directory mode reject identical input/output directories, and in
 both modes reject output aliases of input files. Existing output GDS and generated reports may be replaced. Rerunning
 can overwrite manual corrections in `gds/fix`. A single-file run replaces only
-its submission's GDS/XOR pair and the two run summaries beside the input
-GDS; the summaries contain only that file's results.
+its submission's GDS/XOR pair and the two run summaries in the output
+root; the summaries contain only that file's results.
 
 Preserve top-cell names, instance placement, transformations, arrays, database
 units, and unaffected design data. Replacements adopt the destination cell's
@@ -594,7 +631,7 @@ from geometric XOR.
 ### JSON and Markdown replacement reports
 
 Write `library_replace_report.json` and `library_replace_report.md` in the
-output root for a directory run or beside the selected input GDS for a file run. Both represent the same run and information. Use a versioned
+output root for both directory and single-file runs. Both represent the same run and information. Use a versioned
 JSON schema (`schema_version: 2`) with run configuration, current library
 catalog/source paths, applied mappings, per-file records, and a final summary.
 The Markdown version presents per-file results first and overall totals last.
@@ -628,7 +665,8 @@ Each file record contains:
   affected cells, with original and destination identities where applicable;
 - defunct/unavailable libraries and non-matching references grouped by library,
   with the corresponding cells, candidates, outcomes, and reasons;
-- every non-library cell with matching candidates and its selected action;
+- every non-library cell with matching candidates, per-candidate data comparison
+  results, and its selected action;
 - PCell usage by original library, with details only for explicitly selected
   PCells as specified above;
 - unchanged replacement counts and unresolved-reference counts;
@@ -723,9 +761,9 @@ Indirectly affected cells: TOP (descendant geometry changed).
 
 ### Non-library candidates
 
-| Local cell | Candidate | Action |
-| --- | --- | --- |
-| LOGO | TR-1um_Characters2/LOGO | Preserved; replacement disabled |
+| Local cell | Candidate | Modified | Action |
+| --- | --- | --- | --- |
+| LOGO | TR-1um_Characters2/LOGO | false | Preserved; replacement disabled |
 
 ### PCell usage by library
 
@@ -769,9 +807,26 @@ Report: example_xor.lyrdb
 
 ```
 
+The corresponding candidate comparison in JSON is:
+
+```json
+{
+  "local_cell": "LOGO",
+  "candidates": ["TR-1um_Characters2/LOGO"],
+  "candidate_comparisons": {
+    "TR-1um_Characters2/LOGO": {"modified": false}
+  },
+  "action": "preserved",
+  "reason": "replacement-disabled"
+}
+```
+
 ### Validation requirements
 
-Tests must cover same-name refresh, prohibited implicit cross-library refresh,
+Tests must cover equal and differing non-library candidate data, a single
+candidate, multiple candidates with aligned comparison results, text/property
+and descendant-only differences, suffix-only identity differences, comparison
+failures, and reporting with replacement disabled. Also cover same-name refresh, prohibited implicit cross-library refresh,
 explicit mappings from available and defunct libraries, missing destination
 cells, PCell preservation by default (including libraryless PCells), parent refreshes
 that reuse equal-parameter variants despite suffix differences or create new

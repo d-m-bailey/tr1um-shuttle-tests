@@ -215,6 +215,67 @@ def layouts_match(first, second):
     return True
 
 
+def candidate_data_comparison(first, second):
+    """Compare hierarchy data on an exact grid, independently of cell names."""
+    try:
+        if first is None or second is None:
+            raise ValueError('Candidate cell unavailable')
+        units = [Fraction(str(cell.layout().dbu)) for cell in (first, second)]
+        denominator = lcm(*(unit.denominator for unit in units))
+        grid = Fraction(gcd(*(int(unit * denominator) for unit in units)), denominator)
+        if grid <= 0:
+            raise ValueError('Invalid database units')
+
+        def signature(root, factor):
+            cache, active = {}, set()
+            def coordinate(value):
+                result = value * factor
+                if abs(result) >= 2**31:
+                    raise ValueError('Data cannot be represented on the exact comparison grid')
+                return result
+            def properties(obj):
+                return repr(sorted(obj.properties().items(), key=repr))
+            def visit(cell):
+                index = cell.cell_index()
+                if index in active:
+                    raise ValueError('Cyclic cell hierarchy')
+                if index in cache:
+                    return cache[index]
+                active.add(index)
+                layout = cell.layout()
+                shapes, instances = [], []
+                scale = pya.ICplxTrans(factor, 0, False, 0, 0)
+                for layer in layout.layer_indices():
+                    info = layout.get_info(layer)
+                    for shape in cell.shapes(layer):
+                        bounds = shape.bbox()
+                        for value in (bounds.left, bounds.bottom, bounds.right, bounds.top):
+                            coordinate(value)
+                        kind = next((kind for kind in ('box', 'polygon', 'path', 'text', 'edge')
+                                     if getattr(shape, 'is_' + kind)()), None)
+                        if kind is None:
+                            raise ValueError('Unsupported shape type in data comparison')
+                        geometry = getattr(shape, kind).transformed(scale)
+                        shapes.append((info.layer, info.datatype, info.name, kind,
+                                       geometry.to_s(), properties(shape)))
+                for inst in cell.each_inst():
+                    trans = inst.cplx_trans
+                    placement = (trans.mag, trans.angle, trans.is_mirror(),
+                                 coordinate(trans.disp.x), coordinate(trans.disp.y))
+                    array = (coordinate(inst.a.x), coordinate(inst.a.y),
+                             coordinate(inst.b.x), coordinate(inst.b.y), inst.na, inst.nb)
+                    instances.append((visit(layout.cell(inst.cell_index)), placement, array, properties(inst)))
+                result = hashlib.sha256(repr((sorted(shapes), sorted(instances), properties(cell))).encode()).hexdigest()
+                active.remove(index)
+                cache[index] = result
+                return result
+            return visit(root)
+
+        return {'modified': signature(first, int(units[0] / grid)) != signature(second, int(units[1] / grid))}
+    except (ValueError, RuntimeError, OverflowError, AttributeError, TypeError) as exc:
+        return {'modified': None, 'reason': str(exc)}
+
+
 def narrow_layout_candidates(cell, candidates, catalog):
     if len(candidates) < 2:
         return candidates
@@ -618,7 +679,9 @@ def process_file(source, output, catalog, library_maps, cell_maps, replace_plain
         if not candidates and not explicit:
             continue
         target = explicit or (candidates[0] if replace_plain and len(candidates) == 1 else None)
-        record = dict(local_cell=cell.name, candidates=candidates, selected=target, matched_patterns=matched_patterns,
+        comparisons = {candidate: candidate_data_comparison(cell, catalog[candidate.split('/', 1)[0]].layout().cell(candidate.split('/', 1)[1]))
+                       for candidate in candidates}
+        record = dict(local_cell=cell.name, candidates=candidates, candidate_comparisons=comparisons, selected=target, matched_patterns=matched_patterns,
                       action='replaced' if target else 'preserved',
                       reason='explicit-cell-mapping' if explicit else 'unique-layout-match' if layout_matched else 'unique-name' if target else 'ambiguous' if len(candidates) > 1 else 'replacement-disabled')
         result['non_library_candidates'].append(record)
@@ -775,8 +838,11 @@ def markdown_report(report):
                   [(r['local_cell'], r['saved_cell'], r['available'], r['candidates'], r['action'], r['reason'])
                    for r in issues if (r['original_library'] or '(unknown)') == lib])
         lines.extend(['', '### Non-library candidates'])
-        table(['Cell', 'Candidates', 'Selected', 'Action', 'Reason', 'Matched patterns'],
-              [(r['local_cell'], r['candidates'], r['selected'], r['action'], r['reason'], r.get('matched_patterns', [])) for r in file.get('non_library_candidates', [])])
+        table(['Cell', 'Candidates', 'Modified', 'Selected', 'Action', 'Reason', 'Matched patterns'],
+              [(r['local_cell'], r['candidates'],
+                [comparison['modified'] if comparison['modified'] is not None else 'unknown: ' + comparison.get('reason', 'Comparison unavailable')
+                 for candidate in r['candidates'] for comparison in [r.get('candidate_comparisons', {}).get(candidate, {'modified': None})]],
+                r['selected'], r['action'], r['reason'], r.get('matched_patterns', [])) for r in file.get('non_library_candidates', [])])
         lines.extend(['', '### PCell variants used by refreshed parents'])
         table(['Library', 'Base cell', 'Created variants', 'Reused variants', 'Created from embedded data'],
               [(r['library'] or 'none', r['base_cell'], r['created'], r['reused'], r['embedded_without_parameters']) for r in file.get('pcell_dependency_variants', [])])
@@ -803,7 +869,7 @@ def refresh_files(input_dir, output_dir, technology='TR-1um', *, catalog=None,
                   library_maps=None, cell_maps=None, replace_plain=False, configuration=None, pcell_maps=None):
     input_dir, output_dir = Path(input_dir).resolve(), Path(output_dir).resolve()
     sources = gds_inputs(input_dir)
-    summary_dir = output_dir if input_dir.is_dir() else input_dir.parent
+    summary_dir = output_dir
     if input_dir == output_dir:
         raise ValueError('Input and output directories must differ')
     catalog = library_catalog(technology) if catalog is None else catalog

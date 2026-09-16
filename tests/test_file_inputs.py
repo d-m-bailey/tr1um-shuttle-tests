@@ -100,7 +100,7 @@ class FileInputs(unittest.TestCase):
         self.gds('b.gds')
         untouched = self.output/'b.gds'; untouched.write_bytes(b'unchanged')
         self.assertEqual(refresh_files(first, self.output, catalog={}), 1)
-        summary = json.loads((self.source/'library_replace_report.json').read_text())
+        summary = json.loads((self.output/'library_replace_report.json').read_text())
         self.assertEqual(summary['configuration']['input_type'], 'file')
         self.assertEqual(len(summary['files']), 1)
         self.assertEqual(untouched.read_bytes(), b'unchanged')
@@ -170,14 +170,18 @@ class FileInputs(unittest.TestCase):
         self.assertEqual(check_files(self.collection, output_dir=self.output), 0)
         self.assertTrue((self.output / 'ord-2/chip.collinear.lyrdb').is_file())
 
-    def test_single_report_routing_and_batch_preservation(self):
+    def test_single_report_routing_replaces_output_summary(self):
         source = self.gds('chip.gds')
         batch = self.output / 'library_replace_report.json'
         batch.write_text('batch sentinel')
         refresh_files(source, self.output, catalog={})
-        self.assertEqual(batch.read_text(), 'batch sentinel')
-        report = json.loads((self.source / 'library_replace_report.json').read_text())
-        self.assertTrue((self.source / report['files'][0]['xor']['report']).is_file())
+        report = json.loads(batch.read_text())
+        self.assertEqual(len(report['files']), 1)
+        self.assertTrue((self.output / 'library_replace_report.md').is_file())
+        self.assertFalse((self.source / 'library_replace_report.json').exists())
+        self.assertFalse((self.source / 'library_replace_report.md').exists())
+        self.assertTrue((self.output / report['files'][0]['xor']['report']).is_file())
+        self.assertTrue((self.output / report['files'][0]['output_report_path']).is_file())
         rule = self.root / 'run.drc'
         rule.touch()
         def fake(command, **kwargs):
