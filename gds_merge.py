@@ -104,7 +104,7 @@ def copy_cell_hierarchy(target_layout, target_cell_name, source_top):
         raise RuntimeError(f"Failed to copy full hierarchy for {target_cell_name}: {exc}") from exc
 
 
-def merge_manifest_cells_to_aggregate(top_file_path, output_file_path, source_dir, manifest_path, mode):
+def merge_manifest_cells_to_aggregate(top_file_path, output_file_path, source_dir, manifest_path, mode, *, order_id=None):
     """Merge source GDS files into the aggregate layout in replace or hierarchy mode."""
     if mode not in {"replace", "hierarchy"}:
         raise ValueError(f"Unsupported mode '{mode}'")
@@ -112,6 +112,8 @@ def merge_manifest_cells_to_aggregate(top_file_path, output_file_path, source_di
     source_dir = Path(source_dir).resolve()
     top_file_path, output_file_path = Path(top_file_path).resolve(), Path(output_file_path).resolve()
     sources = gds_inputs(source_dir)
+    if order_id is not None and (not source_dir.is_file() or not order_id.strip()):
+        raise ValueError('--order-id requires a single GDS file and a nonempty ORD')
     if source_dir.is_file():
         protect_inputs([top_file_path, output_file_path], sources)
     else:
@@ -135,7 +137,8 @@ def merge_manifest_cells_to_aggregate(top_file_path, output_file_path, source_di
             return [p for p in submission if local_name and name_matches(p)]
         known_orders = {order_key(e.get("orderId")) for e in manifest_entries}
         matches = [p for p in sources if local_name and name_matches(p)
-                   and order_key(p.parent.name) not in known_orders]
+                   and order_key(p.parent.name) not in known_orders
+                   and not order_key(p.parent.name).startswith('ord_')]
         # Filename fallback must identify both a unique file and a unique ORD.
         owners = [e for e in manifest_entries if local_name and
                   normalize_name(mapped_name(e.get('orderId'))) == normalize_name(local_name)]
@@ -145,9 +148,26 @@ def merge_manifest_cells_to_aggregate(top_file_path, output_file_path, source_di
     selections = [(entry, matches if len(matches) == 1 and sum(matches[0] in others for _, others in selections) == 1 else [])
                   for entry, matches in selections]
     if source_dir.is_file():
-        selections = [(entry, matches) for entry, matches in selections if len(matches) == 1]
-        if len(selections) != 1 or not selections[0][0].get('gdsTopCell'):
-            raise ValueError('Source must map to exactly one aggregate ORD entry')
+        inferred = source_dir.parent.name
+        requested = order_id if order_id is not None else inferred
+        entries = [entry for entry in manifest_entries
+                   if order_key(entry.get('orderId')) == order_key(requested)]
+        method = 'explicit --order-id' if order_id is not None else 'submission directory'
+        if not entries and order_id is None and not order_key(inferred).startswith('ord_'):
+            method = 'filename fallback'
+            entries = [entry for entry in manifest_entries
+                       if mapped_name(entry.get('orderId')) and
+                       normalize_name(source_dir.stem) == normalize_name(mapped_name(entry.get('orderId')))]
+        diagnostic = (f'Source {source_dir}; inferred ORD={inferred!r}; '
+                      f'requested ORD={requested!r}; matching via {method}; manifest={manifest_path}')
+        if len(entries) != 1:
+            matches = [(entry.get('orderId'), entry.get('gdsTopCell')) for entry in entries]
+            reason = 'no matching ORD entry' if not entries else 'multiple matching ORD entries'
+            raise ValueError(f'{diagnostic}: {reason}; matches={matches}. '
+                             'Check the submission directory and manifest, or use --order-id for an explicit target.')
+        if not entries[0].get('gdsTopCell'):
+            raise ValueError(f"{diagnostic}: ORD {entries[0]['orderId']} has no gdsTopCell")
+        selections = [(entries[0], [source_dir])]
     if not sources:
         print('No source GDS files selected; aggregate unchanged.')
         return 0
@@ -165,7 +185,7 @@ def merge_manifest_cells_to_aggregate(top_file_path, output_file_path, source_di
             continue
 
         if len(matches) != 1:
-            cprint(f'Warning: no unique source for {order_id}; skipping.', 'yellow', file=sys.stderr)
+            cprint(f'Warning: no unique source for ORD {order_id} under {source_dir}; candidates={[str(p) for p in candidates(entry)]}; check submission directories and manifest; skipping.', 'yellow', file=sys.stderr)
             continue
         source_gds_path = matches[0]
 
@@ -205,6 +225,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("gds_top", nargs="?", default="../project/ALL_GDSII_MDP.gds", help="Aggregate GDS file to update.")
     add_input_arguments(parser, legacy=('--gds-dir', '-d'))
+    parser.add_argument("--order-id", help="Explicit manifest ORD target for a single --input GDS file")
     parser.add_argument("--manifest", default="../project/manifest.json", help="Project manifest containing ORD-to-cell mapping.")
     parser.add_argument("--gds_out", "-o", help="Output GDS file (default: replace the input aggregate)")
     parser.add_argument(
@@ -221,4 +242,4 @@ if __name__ == "__main__":
     source_dir = selected_input(parser, args, Path('gds/mdp'))
     manifest_path = Path(args.manifest).resolve()
 
-    merge_manifest_cells_to_aggregate(gds_top, output_path, source_dir, manifest_path, args.mode)
+    merge_manifest_cells_to_aggregate(gds_top, output_path, source_dir, manifest_path, args.mode, order_id=args.order_id)

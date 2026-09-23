@@ -115,6 +115,9 @@ class FileInputs(unittest.TestCase):
         self.assertEqual(check_files(self.output), 0)
 
     def test_merge_single_ord_only_and_unmapped_rejected(self):
+        renamed = self.collection / 'unassigned'
+        self.source.rename(renamed)
+        self.source = renamed
         source = self.gds('tr_1um_ZEP.mdp.GDS', width=20)
         self.gds('tr_1um_ishikai01.gds', width=99)
         aggregate = self.root/'aggregate.gds'
@@ -244,11 +247,71 @@ class FileInputs(unittest.TestCase):
         result = pya.Layout()
         result.read(str(target))
         self.assertEqual([result.cell(name).bbox().width() for name in ('ZEP', 'OTHER')], [20, 20])
+        # Single-file mode ignores the sibling submission with the same basename.
+        self.assertEqual(merge_manifest_cells_to_aggregate(aggregate, target, second, manifest, 'replace'), 1)
+        result = pya.Layout()
+        result.read(str(target))
+        self.assertEqual(result.cell('ZEP').bbox().width(), 5)
+        self.assertEqual(result.cell('OTHER').bbox().width(), 20)
         (first_dir / 'another.gds').write_bytes(second.read_bytes())
         self.assertEqual(merge_manifest_cells_to_aggregate(aggregate, target, self.collection, manifest, 'replace'), 1)
         result = pya.Layout()
         result.read(str(target))
         self.assertEqual(result.cell('ZEP').bbox().width(), 5)
+
+    def test_merge_explicit_ord_and_mapping_diagnostics(self):
+        source = self.gds('unmapped.gds', width=20)
+        aggregate = self.root / 'aggregate.gds'
+        layout = pya.Layout()
+        layout.create_cell('TARGET').shapes(layout.layer(1, 0)).insert(pya.Box(0, 0, 5, 5))
+        layout.write(str(aggregate))
+        manifest = self.root / 'manifest.json'
+        entry = {'type': 'user', 'orderId': 'ORD-123', 'gdsTopCell': 'TARGET'}
+        manifest.write_text(json.dumps({'entries': [entry]}))
+        target = self.output / 'merged.gds'
+        self.assertEqual(merge_manifest_cells_to_aggregate(
+            aggregate, target, source, manifest, 'replace', order_id='ord_123'), 1)
+        result = pya.Layout()
+        result.read(str(target))
+        self.assertEqual(result.cell('TARGET').bbox().width(), 20)
+        original = target.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'single GDS'):
+            merge_manifest_cells_to_aggregate(aggregate, target, self.collection, manifest, 'replace', order_id='ORD-123')
+        for entries, requested, reason in [
+            ([entry], 'ORD-404', 'no matching ORD'),
+            ([entry, entry], 'ORD-123', 'multiple matching ORD'),
+            ([dict(entry, gdsTopCell='')], 'ORD-123', 'no gdsTopCell'),
+        ]:
+            manifest.write_text(json.dumps({'entries': entries}))
+            with self.assertRaisesRegex(ValueError, reason) as caught:
+                merge_manifest_cells_to_aggregate(aggregate, target, source, manifest, 'replace', order_id=requested)
+            self.assertIn(str(source), str(caught.exception))
+            self.assertIn(str(manifest), str(caught.exception))
+            self.assertIn(requested, str(caught.exception))
+            self.assertEqual(target.read_bytes(), original)
+
+    def test_merge_directory_identity_precedes_filename(self):
+        source = self.gds('tr_1um_ZEP.mdp.gds', width=20)
+        # Parent ORD wins even though the filename maps to a different entry.
+        aggregate = self.root / 'aggregate.gds'
+        layout = pya.Layout()
+        for name in ('TARGET', 'ZEP'):
+            layout.create_cell(name).shapes(layout.layer(1, 0)).insert(pya.Box(0, 0, 5, 5))
+        layout.write(str(aggregate))
+        manifest = self.root / 'manifest.json'
+        manifest.write_text(json.dumps({'entries': [
+            {'type': 'user', 'orderId': 'ORD-1', 'gdsTopCell': 'TARGET'},
+            {'type': 'user', 'orderId': 'ORD-260820-054538-01', 'gdsTopCell': 'ZEP'}]}))
+        target = self.output / 'merged.gds'
+        self.assertEqual(merge_manifest_cells_to_aggregate(aggregate, target, source, manifest, 'replace'), 1)
+        result = pya.Layout()
+        result.read(str(target))
+        self.assertEqual(result.cell('TARGET').bbox().width(), 20)
+        self.assertEqual(result.cell('ZEP').bbox().width(), 5)
+        unknown = self.collection / 'ORD-404'
+        self.source.rename(unknown)
+        with self.assertRaisesRegex(ValueError, 'no matching ORD'):
+            merge_manifest_cells_to_aggregate(aggregate, target, unknown / source.name, manifest, 'replace')
 
     def test_cli_conflicts_and_legacy_file_rejection(self):
         first=self.gds('a.gds')

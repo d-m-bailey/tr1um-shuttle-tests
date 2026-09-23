@@ -982,6 +982,37 @@ its corresponding local GDS filename by a known mapping such as:
 - `ORD-260820-054538-01` -> `tr_1um_ZEP.gds`
 - `ORD-260614-000834-01` -> `tr_1um_atmarktechno.gds`
 
+Source identity is the pair of submission directory and filename. Identical
+basenames in different submission directories are valid. For a single-file
+input, resolve the target in this order:
+
+1. If `--order-id ORD` is supplied, match that manifest `orderId` explicitly.
+   This overrides the parent-directory identity and is valid only with a single
+   GDS input. Reject empty values and directory inputs before writing anything.
+2. Otherwise match the input's parent directory to the manifest `orderId`,
+   ignoring case and treating hyphens and underscores as equivalent.
+3. Only when the parent directory supplies no ORD identity, use the existing
+   filename mapping if it identifies exactly one manifest entry. An ORD-shaped
+   directory absent from the manifest is an error, not a filename fallback.
+
+Require exactly one matching manifest entry and a nonempty `gdsTopCell`.
+Reject missing or duplicate entries and missing target-cell names before writing
+outputs. Errors must identify the selected source path, inferred and explicitly
+requested ORD, matching method, manifest path, and specific failure reason,
+including candidate ORD/target-cell pairs for ambiguous matches. Directory-mode
+warnings must identify the ORD, input root, and candidate source paths.
+
+For a file outside the submission layout, for example:
+
+```sh
+python3 gds_merge.py aggregate.gds --input /tmp/chip.mdp.gds \
+  --order-id ORD-260530-005051-01 --manifest ../project/manifest.json
+```
+
+Test identical basenames in different submission directories, directory identity
+precedence over filename mapping, explicit ORD selection, unknown and duplicate
+ORD entries, absent `gdsTopCell`, and rejection of `--order-id` with a directory.
+
 The mapping is therefore:
 
 - aggregate manifest ORD name -> aggregate cell in `ALL_GDSII_MDP.gds`
