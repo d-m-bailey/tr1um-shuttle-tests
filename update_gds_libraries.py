@@ -108,7 +108,7 @@ def mapping_options(values, cell=False):
     for value in values:
         source, sep, target = value.partition('->')
         if not sep or not source or not target or '->' in target:
-            raise ValueError(f'Invalid mapping: {value}; expected OLD->NEW')
+            raise ValueError(f'Invalid mapping: {value}; expected ORIGINAL->DESTINATION (replace ORIGINAL with DESTINATION)')
         if cell and ('/' not in target or not all(target.split('/', 1))):
             raise ValueError(f'Invalid cell destination: {target}; expected LIBRARY/CELL')
         if source in result and result[source] != target:
@@ -436,101 +436,251 @@ def parameter_identity(library, base, parameters):
     return library, pcell_base(base), tuple(sorted((k, freeze(v)) for k, v in parameters.items()))
 
 
-def replace_selected(layout, selections, identities=None, catalog=None):
-    """Import parents; share parameter-identical PCells, isolate new variants."""
-    identities = identities or {}
-    catalog = catalog or {}
-    root_map = {}
-    for name, (owner, cell) in selections.items():
-        root_map.setdefault((id(owner), cell.cell_index()), layout.cell(name))
-    variants = {}
-    hidden_cells = {n for n, i in identities.items() if i['pcell'] and n not in selections}
-    for name, identity in identities.items():
-        if identity['pcell'] and not identity.get('inferred') and name not in selections:
-            try:
-                parameters = {p[2:p.index(')=')]: decode_parameter(p.split(')=', 1)[1]) for p in identity['parameters']}
-                key = parameter_identity(identity['library'], identity['cell'], parameters)
-                variants.setdefault(key, layout.cell(name))
-            except ValueError:
-                pass  # Unknown parameters cannot establish variant equivalence.
-    imported, dependency_records, variant_records = {}, [], {}
-    generated_layouts = []
-    active = set()
+def replace_selected(layout, selections, identities=None, catalog=None, output_names=None, collision_replacements=None, name_overrides=None):
+    """Plan destination names, reuse equal embedded trees, then redirect instances."""
+    identities, catalog = identities or {}, catalog or {}
+    output_names = output_names if output_names is not None else {}
+    collision_replacements = collision_replacements if collision_replacements is not None else []
+    name_overrides = dict(name_overrides or {})
+    original = {c.name: c for c in layout.each_cell()}
+    selected_indices = {original[n].cell_index() for n in selections}
+    comparisons = {}
 
-    def import_pcell(child):
-        library = child.pcell_library() or child.layout().library()
+    def compare(a, b):
+        key = (id(a.layout()), a.cell_index(), id(b.layout()), b.cell_index())
+        if key not in comparisons:
+            comparisons[key] = candidate_data_comparison(a, b)
+        return comparisons[key]
+
+    stable_cache = {}
+
+    def stable(cell, visiting=None):
+        visiting = set() if visiting is None else visiting
+        if cell.cell_index() in visiting:
+            raise ValueError('Cyclic input hierarchy')
+        index = cell.cell_index()
+        if index not in stable_cache:
+            if index in selected_indices:
+                stable_cache[index] = compare(cell, selections[cell.name][1])['modified'] is False
+            else:
+                stable_cache[index] = all(stable(layout.cell(i.cell_index), visiting | {index}) for i in cell.each_inst())
+        return stable_cache[index]
+
+    def existing_variant_matches(candidate, source):
+        identity = identities.get(candidate.name, {})
+        if not identity.get('pcell') or identity.get('inferred'):
+            return False
+        try:
+            parameters = {p[2:p.index(')=')]: decode_parameter(p.split(')=', 1)[1]) for p in identity['parameters']}
+            library = source.pcell_library() or source.layout().library()
+            return parameter_identity(identity['library'], identity['cell'], parameters) == parameter_identity(
+                library.name() if library else None, source.pcell_name(), source.pcell_parameters_by_name())
+        except (ValueError, KeyError):
+            return False
+
+    def same_destination(first, second):
+        if first.is_pcell_variant() != second.is_pcell_variant():
+            return False
+        if first.is_pcell_variant():
+            def identity(cell):
+                library = cell.pcell_library() or cell.layout().library()
+                return parameter_identity(library.name() if library else None,
+                                          cell.pcell_name(), cell.pcell_parameters_by_name())
+            if identity(first) != identity(second):
+                return False
+        return compare(first, second)['modified'] is False
+
+    # Validate every source before allocating names or clearing any cells.
+    original_top_indices = {c.cell_index() for c in layout.top_cells()}
+    groups = {}
+    for name, (owner, source) in sorted(selections.items()):
+        check = compare(source, source)
+        if check['modified'] is None and 'Cyclic' in check.get('reason', ''):
+            raise ValueError(check['reason'])
+        desired = name_overrides.get(name, pcell_base(source.pcell_name()) if source.is_pcell_variant() else source.name)
+        if source.is_pcell_variant():
+            base, number = desired, 0
+            while ((desired in groups and not same_destination(groups[desired][0][1], source))
+                   or (desired in original and desired not in selections and
+                       (not existing_variant_matches(original[desired], source)
+                        or compare(original[desired], source)['modified'] is not False))):
+                number += 1
+                desired = f'{base}${number}'
+        if desired in groups and not same_destination(groups[desired][0][1], source):
+            raise ValueError(f'Conflicting replacement definitions for destination {desired}')
+        groups.setdefault(desired, []).append((name, source))
+        output_names[name] = desired
+    for desired, entries in groups.items():
+        existing = original.get(desired)
+        if existing is not None and desired not in selections:
+            if not stable(existing) or compare(existing, entries[0][1])['modified'] is not False:
+                # Search every static definition, not just same-name candidates.
+                matches = []
+                identity = identities.get(desired, {})
+                if stable(existing) and not identity.get('pcell') and not known_pcell_base(desired, catalog):
+                    for library_name, library in sorted(catalog.items()):
+                        owner = library.layout()
+                        for candidate in sorted(owner.each_cell(), key=lambda c: c.name):
+                            if candidate.is_pcell_variant() or known_pcell_base(candidate.name, catalog):
+                                continue
+                            if compare(existing, candidate)['modified'] is False:
+                                matches.append((library_name, candidate.name, owner, candidate))
+                if not matches:
+                    raise ValueError(f'Destination name collision: {desired} belongs to differing unselected data; '
+                                     'no exact static-cell data match in available libraries')
+                matches.sort(key=lambda m: (m[1] != desired, m[0], m[1]))
+                library_name, cell_name, owner, candidate = matches[0]
+                # Reserve a separate local identity when the library name is occupied.
+                output_name = cell_name
+                reserved = set(original) | set(groups) | set(name_overrides.values())
+                suffix = 0
+                while output_name in reserved:
+                    suffix += 1
+                    output_name = f'{cell_name}${suffix}'
+                collision_replacements.append(dict(
+                    local_cell=desired, original_library=identity.get('library'),
+                    original_cell=identity.get('cell') or desired,
+                    destination_library=library_name, destination_cell=cell_name,
+                    output_cell=output_name, reason='collision-library-match',
+                    action='replaced', modified=False,
+                    matching_libraries=[f'{m[0]}/{m[1]}' for m in matches]))
+                expanded = dict(selections, **{desired: (owner, candidate)})
+                name_overrides[desired] = output_name
+                output_names.clear()
+                return replace_selected(layout, expanded, identities, catalog, output_names,
+                                        collision_replacements, name_overrides)
+
+    stable_originals = [c for n, c in sorted(original.items()) if n not in selections and stable(c)]
+
+    # Vacate selected names together, so swaps and many-to-one mappings are safe.
+    for name in sorted(selections):
+        original[name].name = layout.unique_cell_name('__replacement_old')
+    roots, targets = {}, {}
+    for desired, entries in sorted(groups.items()):
+        targets[desired] = original[desired] if desired in original and desired not in selections else layout.create_cell(desired)
+        for name, source in entries:
+            roots[(id(selections[name][0]), source.cell_index())] = targets[desired]
+    hidden = {n for n, i in identities.items() if i['pcell'] and n not in selections}
+    imported, dependencies, variants = {}, [], {}
+    active, built = set(), set()
+    generated_layouts, variant_identities = [], {}
+
+    def variant_record(child, action, embedded=False):
+        library = child.pcell_library() or child.layout().library() if child.is_pcell_variant() else None
         libname = library.name() if library is not None else None
-        base = pcell_base(child.pcell_name())
-        params = child.pcell_parameters_by_name()
-        key = parameter_identity(libname, base, params)
-        if key in variants:
-            variant_records.setdefault(key, dict(library=libname, base_cell=base, action='reused'))
-            return variants[key]
-        # Generate from the parent's declaration and parameters, never a name suffix.
-        if library is None:
-            raise ValueError('Parent PCell dependency has no registered library declaration')
-        generated = pya.Layout()
-        generated.dbu = library.layout().dbu
-        declaration = library.layout().pcell_declaration(base)
-        index = generated.add_pcell_variant(library, library.layout().pcell_id(base),
-                                            [params[p.name] for p in declaration.get_parameters()])
-        fresh = generated.cell(index)
-        if fresh.pcell_parameters_by_name() != params:
-            raise ValueError('Parent PCell parameters were not reproduced')
-        generated_layouts.append(generated)
-        dest = layout.create_cell(layout.unique_cell_name(base))
-        variants[key] = dest
-        hidden_cells.add(dest.name)
-        variant_records[key] = dict(library=libname, base_cell=base, action='created')
-        copy_into(generated, fresh, dest, hidden=True)
+        base = pcell_base(child.pcell_name() if child.is_pcell_variant() else child.name)
+        key = (id(child.layout()), child.cell_index())
+        variants[key] = dict(library=libname, base_cell=base, action=action, embedded_without_parameters=embedded)
+
+    def pcell_compatible(candidate, child):
+        library = child.pcell_library() or child.layout().library()
+        wanted = parameter_identity(library.name() if library else None, child.pcell_name(), child.pcell_parameters_by_name())
+        if candidate.cell_index() in variant_identities:
+            return variant_identities[candidate.cell_index()] == wanted
+        return existing_variant_matches(candidate, child)
+
+    def dependency(child, owner, inherited_hidden=False):
+        key = (id(owner), child.cell_index())
+        if key in active:
+            raise ValueError('Cyclic replacement hierarchy')
+        if key in roots:
+            dest = roots[key]
+            build(owner, child, dest)
+            return dest
+        if key in imported:
+            return imported[key]
+        live = child.is_pcell_variant()
+        embedded = not live and known_pcell_base(child.name, catalog)
+        conceal = inherited_hidden or live or embedded
+        candidates = sorted(stable_originals, key=lambda c: (c.name != child.name, c.name))
+        candidates += sorted({c.cell_index(): c for c in imported.values() if c.cell_index() in built}.values(), key=lambda c: c.name)
+        reason = 'no equivalent existing definition'
+        dest = None
+        for candidate in candidates:
+            if candidate.cell_index() in original_top_indices:
+                continue  # Reuse must not turn an unrelated original top into a dependency.
+            if live and not pcell_compatible(candidate, child):
+                continue
+            comparison = compare(candidate, child)
+            if comparison['modified'] is False:
+                dest = candidate
+                break
+            if comparison['modified'] is None:
+                reason = 'equivalence unavailable: ' + comparison['reason']
+        action = 'reused' if dest is not None else 'imported'
+        if dest is None:
+            base = pcell_base(child.pcell_name()) if live else child.name
+            dest = layout.create_cell(layout.unique_cell_name(base))
+            imported[key] = dest
+            if live:
+                library = child.pcell_library() or child.layout().library()
+                if library is None:
+                    raise ValueError('Parent PCell dependency has no registered library declaration')
+                params = child.pcell_parameters_by_name()
+                base = pcell_base(child.pcell_name())
+                declaration = library.layout().pcell_declaration(base)
+                generated = pya.Layout()
+                generated.dbu = library.layout().dbu
+                index = generated.add_pcell_variant(library, library.layout().pcell_id(base),
+                                                    [params[p.name] for p in declaration.get_parameters()])
+                fresh = generated.cell(index)
+                if fresh.pcell_parameters_by_name() != params:
+                    raise ValueError('Parent PCell parameters were not reproduced')
+                generated_layouts.append(generated)
+                variant_identities[dest.cell_index()] = parameter_identity(library.name(), base, params)
+                build(generated, fresh, dest, conceal)
+            else:
+                build(owner, child, dest, conceal)
+        else:
+            imported[key] = dest
+        if conceal:
+            hidden.add(dest.name)
+            if live or embedded:
+                variant_record(child, 'reused' if action == 'reused' else 'created', embedded)
+        else:
+            dependencies.append(dict(source_cell=child.name, output_cell=dest.name, action=action,
+                                     reason='equivalent recursive data' if action == 'reused' else reason))
         return dest
 
-    def copy_into(owner, source, target, hidden=False):
+    def build(owner, source, target, conceal=False):
         key = (id(owner), source.cell_index())
         if key in active:
-            raise ValueError('Cyclic library hierarchy')
+            raise ValueError('Cyclic replacement hierarchy')
+        if target.cell_index() in built or target in stable_originals:
+            return
         active.add(key)
-        target.clear()
         target.set_properties(source.properties())
         target.copy_shapes(source)
         for inst in source.each_inst():
-            child = owner.cell(inst.cell_index)
-            child_key = (id(owner), child.cell_index())
-            if child.is_pcell_variant():
-                dest = import_pcell(child)
-            else:
-                dest = root_map.get(child_key) or imported.get(child_key)
-                if dest is None:
-                    generated_without_parameters = known_pcell_base(child.name, catalog)
-                    child_hidden = hidden or generated_without_parameters
-                    if generated_without_parameters:
-                        variant_records[('embedded', child_key)] = dict(library=None, base_cell=pcell_base(child.name), action='created', embedded_without_parameters=True)
-                    name = layout.unique_cell_name(child.name)
-                    dest = layout.create_cell(name)
-                    imported[child_key] = dest
-                    if child_hidden:
-                        hidden_cells.add(name)
-                    else:
-                        dependency_records.append({'source_cell': child.name, 'output_cell': name})
-                    copy_into(owner, child, dest, hidden=child_hidden)
+            dest = dependency(owner.cell(inst.cell_index), owner, conceal)
             array = inst.dcell_inst.dup()
             array.cell_index = dest.cell_index()
-            inserted = target.insert(array)
-            inserted.set_properties(inst.properties())
+            target.insert(array).set_properties(inst.properties())
         active.remove(key)
+        built.add(target.cell_index())
 
-    for name, (owner, cell) in selections.items():
-        copy_into(owner, cell, layout.cell(name))
+    for desired, entries in sorted(groups.items()):
+        name, source = entries[0]
+        build(selections[name][0], source, targets[desired])
+    redirects = {original[n].cell_index(): targets[output_names[n]].cell_index() for n in selections}
+    for cell in list(layout.each_cell()):
+        if cell.cell_index() in selected_indices:
+            continue
+        for inst in list(cell.each_inst()):
+            if inst.cell_index in redirects:
+                inst.cell_index = redirects[inst.cell_index]
+    for index in selected_indices:
+        layout.delete_cell(index)
     grouped = {}
-    for record in variant_records.values():
+    for record in variants.values():
         key = record['library'], record['base_cell']
         row = grouped.setdefault(key, dict(library=key[0], base_cell=key[1], created=0, reused=0, embedded_without_parameters=0))
         row[record['action']] += 1
-        row['embedded_without_parameters'] += bool(record.get('embedded_without_parameters'))
-    return dependency_records, list(grouped.values()), hidden_cells
+        row['embedded_without_parameters'] += bool(record.get('embedded_without_parameters')) and record['action'] == 'created'
+    return dependencies, list(grouped.values()), hidden
 
 
-def xor_report(before_path, after_path, report_path):
+def xor_report(before_path, after_path, report_path, top_mapping=None):
     """Called in a fresh Python process; context is stripped before either read."""
     before, _ = read_plain(before_path)
     after, _ = read_plain(after_path)
@@ -539,18 +689,26 @@ def xor_report(before_path, after_path, report_path):
     grid = Fraction(gcd(*(int(u * denominator) for u in units)), denominator)
     factors = [int(u / grid) for u in units]
     report = rdb.ReportDatabase('Library replacement XOR')
-    tops = sorted({c.name for l in (before, after) for c in l.top_cells()})
+    before_tops = {c.name for c in before.top_cells()}
+    after_tops = {c.name for c in after.top_cells()}
+    mapping = top_mapping or {}
+    pairs = [(name, mapping.get(name, name)) for name in sorted(before_tops)]
+    paired = {b for _, b in pairs}
+    pairs += [(name, name) for name in sorted(after_tops - paired - before_tops)]
+    tops = [a for a, _ in pairs]
+    missing = [dict(original_top=a, output_top=b, missing_from='before' if a not in before_tops else 'after')
+               for a, b in pairs if a not in before_tops or b not in after_tops]
     if len(tops) == 1:
         report.top_cell_name = tops[0]
     layers = sorted({(l.get_info(i).layer, l.get_info(i).datatype)
                      for l in (before, after) for i in l.layer_indices()})
     categories, breakdown = {}, []
-    for name in tops:
+    for name, output_name in pairs:
         rc = report.create_cell(name)
         for layer, datatype in layers:
             regions = []
-            for layout, factor in zip((before, after), factors):
-                cell = layout.cell(name)
+            for layout, factor, cell_name, top_names in zip((before, after), factors, (name, output_name), (before_tops, after_tops)):
+                cell = layout.cell(cell_name) if cell_name in top_names else None
                 index = layout.find_layer(layer, datatype)
                 region = pya.Region()
                 if cell is not None and index is not None:
@@ -574,10 +732,10 @@ def xor_report(before_path, after_path, report_path):
                 count += 1
                 area += polygon.area() * float(grid)**2
             if count:
-                breakdown.append(dict(top_cell=name, layer=layer, datatype=datatype, markers=count, area_um2=area))
+                breakdown.append(dict(top_cell=name, output_top_cell=output_name, layer=layer, datatype=datatype, markers=count, area_um2=area))
     report.save(str(report_path))
     return dict(report=Path(report_path).name, markers=sum(r['markers'] for r in breakdown),
-                area_um2=sum(r['area_um2'] for r in breakdown), breakdown=breakdown)
+                area_um2=sum(r['area_um2'] for r in breakdown), breakdown=breakdown, top_mapping=mapping, missing_tops=missing)
 
 
 def publish_pair(staged, destinations):
@@ -599,6 +757,36 @@ def publish_pair(staged, destinations):
         raise
 
 
+def remove_empty_cells(layout):
+    """Delete recursively empty cells; TR-1um prBoundary is not drawing content."""
+    empty, active = {}, set()
+
+    def is_empty(cell):
+        index = cell.cell_index()
+        if index in active:
+            raise ValueError('Cyclic cell hierarchy during empty-cell cleanup')
+        if index in empty:
+            return empty[index]
+        if cell.is_ghost_cell():
+            return False  # Missing definitions must still trigger normal validation.
+        active.add(index)
+        has_content = any(not cell.shapes(i).is_empty() for i in layout.layer_indices()
+                          if (layout.get_info(i).layer, layout.get_info(i).datatype) != (235, 0))
+        children_empty = all(is_empty(layout.cell(i.cell_index)) for i in cell.each_inst())
+        active.remove(index)
+        empty[index] = not has_content and children_empty
+        return empty[index]
+
+    doomed = {c.cell_index(): c.name for c in layout.each_cell() if is_empty(c)}
+    for cell in list(layout.each_cell()):
+        for inst in list(cell.each_inst()):
+            if inst.cell_index in doomed:
+                inst.delete()
+    for index in doomed:
+        layout.delete_cell(index)
+    return sorted(doomed.values())
+
+
 def process_file(source, output, catalog, library_maps, cell_maps, replace_plain, result=None, pcell_maps=None):
     before, identities = read_plain(source)
     layout, _ = read_plain(source)
@@ -610,6 +798,8 @@ def process_file(source, output, catalog, library_maps, cell_maps, replace_plain
                   changes=dict(modified=[], added=[], removed=[], indirectly_affected=[]),
                   used_cell_mappings=[], used_library_mappings=[],
                   preexisting_output=(output / source.name).exists())
+    result['empty_cells_removed'] = remove_empty_cells(layout)
+    removed_empty = set(result['empty_cells_removed'])
     pcell_maps = pcell_maps or {}
     chosen = {name for name, identity in identities.items() if identity['pcell']
               and f'{source.name}:{pcell_base(identity["cell"] or name)}' in pcell_maps}
@@ -621,9 +811,11 @@ def process_file(source, output, catalog, library_maps, cell_maps, replace_plain
         if filename == source.name and any(pcell_base(c.name) == base and not identities.get(c.name, {}).get('pcell', False) for c in before.each_cell()):
             if not any(pcell_base(identities[n]['cell'] or n) == base for n in chosen):
                 raise ValueError('PCell selection identifies a non-PCell source')
-    expanded_cells = expand_cell_mappings(before, identities, cell_maps)
+    expanded_cells = expand_cell_mappings(layout, identities, cell_maps)
     selections = {}
     for name in sorted(identities):
+        if name in removed_empty:
+            continue
         identity = identities[name]
         if identity['pcell'] and name not in chosen:
             if before.cell(name) is None or before.cell(name).is_ghost_cell():
@@ -670,7 +862,7 @@ def process_file(source, output, catalog, library_maps, cell_maps, replace_plain
         if not issue['available'] or issue['reason']:
             result['library_issues'].append(issue)
     for cell in sorted(before.each_cell(), key=lambda c: c.name):
-        if cell.name in identities:
+        if cell.name in removed_empty or cell.name in identities:
             continue
         named_candidates = static_candidates(catalog, cell.name, ignore_suffix=True)
         candidates = narrow_layout_candidates(cell, named_candidates, catalog)
@@ -720,16 +912,36 @@ def process_file(source, output, catalog, library_maps, cell_maps, replace_plain
                 if record['local_cell'] == name:
                     record.update(action='preserved', reason=reason)
     result['warnings'] = list(dict.fromkeys(result['warnings']))
-    original_tops = {c.name for c in before.top_cells()}
-    result['dependencies'], result['pcell_dependency_variants'], hidden_cells = replace_selected(layout, selections, identities, catalog)
+    original_tops = {c.name for c in before.top_cells()} - removed_empty
+    output_names = {}
+    collision_replacements = []
+    result['dependencies'], result['pcell_dependency_variants'], hidden_cells = replace_selected(
+        layout, selections, {n: i for n, i in identities.items() if n not in removed_empty}, catalog, output_names, collision_replacements)
+    result['replacements'].extend(collision_replacements)
+    for rescued in collision_replacements:
+        for record in result['non_library_candidates']:
+            if record['local_cell'] == rescued['local_cell']:
+                record.update(action='replaced', reason='collision-library-match',
+                              selected=f"{rescued['destination_library']}/{rescued['destination_cell']}")
+        for issue in result['library_issues']:
+            if issue['local_cell'] == rescued['local_cell']:
+                issue.update(action='replaced', reason='collision-library-match')
+    result['renames'] = [dict(original_cell=n, output_cell=d) for n, d in sorted(output_names.items()) if n != d]
+    result['top_mapping'] = {n: output_names.get(n, n) for n in sorted(original_tops)}
+    expected_tops = set(result['top_mapping'].values())
+    for record in result['replacements']:
+        record['output_cell'] = output_names[record['local_cell']]
     # Remove newly orphaned dependency trees, while retaining original top cells.
     while True:
-        orphaned = [c.cell_index() for c in layout.top_cells() if c.name not in original_tops]
+        orphaned = [c.cell_index() for c in layout.top_cells() if c.name not in expected_tops]
         if not orphaned:
             break
         for index in orphaned:
             layout.delete_cell(index)
-    if {c.name for c in layout.top_cells()} != original_tops:
+    final_empty = remove_empty_cells(layout)
+    result['empty_cells_removed_after_replacement'] = final_empty
+    expected_tops -= set(final_empty)
+    if {c.name for c in layout.top_cells()} != expected_tops:
         raise ValueError('Replacement changed the original top-cell set')
     with tempfile.TemporaryDirectory(dir=output) as directory:
         stage = Path(directory)
@@ -747,11 +959,17 @@ def process_file(source, output, catalog, library_maps, cell_maps, replace_plain
             result['pcell_variant_definition_changes'][kind] = sum(n in hidden_cells for n in names)
             result['changes'][kind] = [n for n in names if n not in hidden_cells]
         for record in result['replacements']:
-            record['modified'] = record['local_cell'] in result['changes']['modified'] or record['local_cell'] in result['changes']['removed']
+            if saved.cell(record['output_cell']) is None and record['output_cell'] in final_empty:
+                record.update(modified=True, action='removed-empty')
+                continue
+            comparison = candidate_data_comparison(before.cell(record['local_cell']), saved.cell(record['output_cell']))
+            if comparison['modified'] is None:
+                raise ValueError('Cannot verify replacement data: ' + comparison['reason'])
+            record['modified'] = comparison['modified']
         xor = stage / (source.stem + '_xor.lyrdb')
         stats = stage / 'xor.json'
         subprocess.run([sys.executable, str(Path(__file__).resolve()), '--xor-worker',
-                        str(source), str(gds), str(xor), str(stats)], check=True, capture_output=True, text=True)
+                        str(source), str(gds), str(xor), str(stats), json.dumps(result['top_mapping'])], check=True, capture_output=True, text=True)
         result['xor'] = json.loads(stats.read_text())
         publish_pair([gds, xor], [output / source.name, output / xor.name])
     result['pcell_usage'] = pcell_usage(identities, chosen, chosen & selections.keys(), catalog)
@@ -765,7 +983,8 @@ def totals(files):
                       original_cells=0, replaced_cells=0, modified_cells=0, added_cells=0,
                       removed_cells=0, indirectly_affected_cells=0, unchanged_replacements=0,
                       unresolved_reference_cells=0, non_library_candidates=0,
-                      non_library_replaced=0, xor_markers=0, xor_area_um2=0.0)
+                      non_library_replaced=0, xor_markers=0, xor_area_um2=0.0,
+                      renamed_cells=0, reused_dependencies=0, imported_dependencies=0, empty_cells_removed=0)
     for key in ('used', 'selected', 'fully_replaced', 'partially_replaced', 'preserved', 'unresolved_selected'):
         summary['pcell_bases_' + key] = 0
     unavailable = set()
@@ -774,6 +993,10 @@ def totals(files):
         summary['original_cells'] += file.get('original_cells', 0)
         if file['status'] == 'succeeded':
             summary['replaced_cells'] += len(file['replacements'])
+            summary['renamed_cells'] += len(file.get('renames', []))
+            summary['empty_cells_removed'] += len(file.get('empty_cells_removed', [])) + len(file.get('empty_cells_removed_after_replacement', []))
+            for action in ('reused', 'imported'):
+                summary[action + '_dependencies'] += len({r['output_cell'] for r in file.get('dependencies', []) if r['action'] == action})
             for variants in file.get('pcell_dependency_variants', []):
                 summary['pcell_dependency_variants_created'] += variants['created']
                 summary['pcell_dependency_variants_reused'] += variants['reused']
@@ -824,13 +1047,17 @@ def markdown_report(report):
         if file['status'] != 'succeeded':
             lines.extend(['', 'No new output pair published for this file.'])
         lines.extend(['', '### Replacement actions'])
-        table(['Cell', 'Original library/cell', 'Destination', 'Reason', 'Matched patterns', 'Modified'],
+        table(['Cell', 'Original library/cell', 'Destination', 'Output cell', 'Reason', 'Matched patterns', 'Matching libraries', 'Modified'],
               [(r['local_cell'], f"{r['original_library']}/{r['original_cell']}",
-                f"{r['destination_library']}/{r['destination_cell']}", r['reason'], r.get('matched_patterns', []), r['modified']) for r in file.get('replacements', [])])
+                f"{r['destination_library']}/{r['destination_cell']}", r.get('output_cell', ''), r['reason'], r.get('matched_patterns', []), r.get('matching_libraries', []), r['modified']) for r in file.get('replacements', [])])
         for kind, cells in file.get('changes', {}).items():
             lines.extend(['', f"### {kind.replace('_', ' ').title()} cells", '', '<br>'.join(esc(c) for c in cells) or 'None.'])
-        lines.extend(['', '### Imported dependencies'])
-        table(['Source cell', 'Output cell'], [(r['source_cell'], r['output_cell']) for r in file.get('dependencies', [])])
+        lines.extend(['', '### Empty cells removed before replacement', '', '<br>'.join(esc(n) for n in file.get('empty_cells_removed', [])) or 'None.',
+                      '', '### Empty cells removed after replacement', '', '<br>'.join(esc(n) for n in file.get('empty_cells_removed_after_replacement', [])) or 'None.'])
+        lines.extend(['', '### Renamed cells'])
+        table(['Original cell', 'Output cell'], [(r['original_cell'], r['output_cell']) for r in file.get('renames', [])])
+        lines.extend(['', '### Dependencies'])
+        table(['Source cell', 'Output cell', 'Action', 'Reason'], [(r['source_cell'], r['output_cell'], r['action'], r['reason']) for r in file.get('dependencies', [])])
         issues = file.get('library_issues', [])
         for lib in sorted({r['original_library'] or '(unknown)' for r in issues}):
             lines.extend(['', f'### Unavailable or non-matching library: {esc(lib)}'])
@@ -856,8 +1083,11 @@ def markdown_report(report):
         if 'xor' in file:
             xor = file['xor']
             lines.extend(['', f"### XOR: [{esc(xor['report'])}]({quote(xor['report'])})", '', f"Markers: {xor['markers']}; summed area: {xor['area_um2']} µm²"])
-            table(['Top cell', 'Layer/datatype', 'Markers', 'Area (µm²)'],
-                  [(r['top_cell'], f"{r['layer']}/{r['datatype']}", r['markers'], r['area_um2']) for r in xor['breakdown']])
+            table(['Original top', 'Output top'], sorted(xor.get('top_mapping', {}).items()))
+            table(['Original top', 'Output top', 'Missing from'],
+                  [(r['original_top'], r['output_top'], r['missing_from']) for r in xor.get('missing_tops', [])])
+            table(['Original top', 'Output top', 'Layer/datatype', 'Markers', 'Area (µm²)'],
+                  [(r['top_cell'], r.get('output_top_cell', r['top_cell']), f"{r['layer']}/{r['datatype']}", r['markers'], r['area_um2']) for r in xor['breakdown']])
     lines.extend(['', '## Unused mappings', '', '```json', json.dumps(report['unused_mappings'], indent=2), '```', '', '## Total summary'])
     table(['Metric', 'Count'], report['summary'].items())
     lines.extend(['', '### Overall PCell usage by library'])
@@ -910,6 +1140,7 @@ def refresh_files(input_dir, output_dir, technology='TR-1um', *, catalog=None,
             except (ValueError, RuntimeError, OSError):
                 continue  # Existing per-file failure reporting handles unreadable inputs.
             classify_pcells(original, identities, catalog)
+            remove_empty_cells(original)
             expand_cell_mappings(original, identities, cell_maps)
     protect_inputs([output_dir / source.parent.name / name for source in sources for name in (source.name, source.stem + '_xor.lyrdb')]
                    + [summary_dir / 'library_replace_report.json', summary_dir / 'library_replace_report.md'], sources)
@@ -953,17 +1184,18 @@ def refresh_files(input_dir, output_dir, technology='TR-1um', *, catalog=None,
 
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == '--xor-worker':
-        before, after, report, stats = map(Path, sys.argv[2:])
-        stats.write_text(json.dumps(xor_report(before, after, report)))
+        before, after, report, stats = map(Path, sys.argv[2:6])
+        mapping = json.loads(sys.argv[6]) if len(sys.argv) > 6 else None
+        stats.write_text(json.dumps(xor_report(before, after, report, mapping)))
         return
     parser = argparse.ArgumentParser(description=__doc__)
     add_input_arguments(parser, legacy=('--input-dir',))
     parser.add_argument('--output-dir', type=Path, default=Path('gds/fix'))
     parser.add_argument('--pdk-root', type=Path, default=os.environ.get('PDK_ROOT'))
     parser.add_argument('--library', action='append', default=[], metavar='NAME=GDS_PATH')
-    parser.add_argument('--replace-library', action='append', default=[], metavar='OLD->NEW')
-    parser.add_argument('--replace-cell', action='append', default=[], metavar='PATTERN->LIBRARY/CELL', help='Case-sensitive glob on original non-library cell names; quote the mapping')
-    parser.add_argument('--replace-pcell', action='append', default=[], metavar='FILE:BASE->LIBRARY/DECLARATION')
+    parser.add_argument('--replace-library', action='append', default=[], metavar='ORIGINAL_LIBRARY->DESTINATION_LIBRARY', help='Replace references to ORIGINAL_LIBRARY using DESTINATION_LIBRARY; quote the mapping')
+    parser.add_argument('--replace-cell', action='append', default=[], metavar='ORIGINAL_LOCAL_PATTERN->DESTINATION_LIBRARY/DESTINATION_CELL', help='Replace ORIGINAL with DESTINATION; case-sensitive glob on original non-library names; quote the mapping')
+    parser.add_argument('--replace-pcell', action='append', default=[], metavar='FILE:ORIGINAL_BASE->DESTINATION_LIBRARY/DECLARATION', help='Replace selected original PCell variants using the destination declaration; quote the mapping')
     parser.add_argument('--replace-non-library', action='store_true')
     args = parser.parse_args()
     args.input_dir = selected_input(parser, args, Path('gds/base'))

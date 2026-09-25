@@ -332,6 +332,19 @@ embedded geometry and saved library identity before any library resolution can
 modify the input layout in memory. Automatic resolution on initial read must
 not bypass the replacement policy or corrupt the before snapshot.
 
+### Mapping direction and terminology
+
+Keep `ORIGINAL->DESTINATION` consistently for `--replace-cell`,
+`--replace-library`, and `--replace-pcell`. Read it as “replace ORIGINAL with
+DESTINATION.” The left side selects existing input data; the right side names
+the library definition to import. Do not reverse the meaning of `->` or accept
+`original<-new` as an alternate syntax. `new->original` would select `new` as
+the original and is not an inverse spelling. This preserves existing commands.
+Help text and malformed-mapping errors must label both sides explicitly; show
+`--replace-cell 'ORIGINAL_LOCAL_PATTERN->DESTINATION_LIBRARY/DESTINATION_CELL'`.
+Quote the entire mapping in shell examples. Reports must distinguish original
+local name, destination library/cell, and final output cell name.
+
 ### Inputs and explicit replacement policy
 
 - `--input PATH` selects a GDS file or directory and defaults to `./gds/base`;
@@ -379,14 +392,19 @@ not bypass the replacement policy or corrupt the before snapshot.
 
 Do not regenerate or replace any original PCell by default, including PCells
 whose saved library name matches an installed library and PCells with no saved
-library. Preserve their embedded geometry. `--replace-library`,
+library. Preserve their embedded geometry, except for the empty-cell removal
+policy below. `--replace-library`,
 `--replace-non-library`, and `--replace-cell` do not authorize PCell replacement.
 A parent-library refresh may introduce PCell variants using the parameters
 specified by the refreshed parent. This does not authorize modifying unrelated
 existing PCell instances. Match variants by original library, normalized base
 PCell declaration name, and the complete parameter set, not generated suffixes:
 
-- Reuse an existing variant when all three match, regardless of `$<number>`.
+- Reuse an existing variant when all three match and its recursive data is
+  equivalent under the dependency-reuse rules below, regardless of `$<number>`.
+  Equal parameters alone are insufficient when embedded geometry differs from
+  the current declaration. Preserve the original variant and import a separate
+  dependency for the refreshed parent in that case.
 - If parameters differ, instantiate a separate variant from the parent's base
   declaration and parameter set. Give it a collision-free local name and direct
   the refreshed parent's instances to it. Unrelated instances retain their
@@ -398,9 +416,12 @@ PCell declaration name, and the complete parameter set, not generated suffixes:
   definition additions/removals separately as counts, not as base-cell updates.
 - Where a parent contains only embedded generated geometry with no recoverable
   parameters, do not invent parameters or reuse a variant based on its suffix.
-  Import that embedded definition separately and identify it as created from
-  embedded data in the summary (`embedded_without_parameters`, a subset of
-  created variants). No declaration regeneration is claimed in this case.
+  Apply the dependency data-equivalence check below: reuse an equivalent
+  original embedded definition without changing it, or import separately when
+  none is equivalent. Identify new imports as created from embedded data
+  (`embedded_without_parameters`, a subset of created variants), and summarize
+  reuse separately. Geometry/data reuse does not establish parameter identity
+  or authorize regeneration. No declaration regeneration is claimed here.
 - Direct replacement of an existing PCell still requires `--replace-pcell`.
   Unreferenced old dependencies may be removed when their parent is refreshed;
   original usage counts describe the input and are not output-inventory counts.
@@ -578,12 +599,112 @@ can overwrite manual corrections in `gds/fix`. A single-file run replaces only
 its submission's GDS/XOR pair and the two run summaries beside the output
 GDS; the summaries contain only that file's results.
 
-Preserve top-cell names, instance placement, transformations, arrays, database
-units, and unaffected design data. Replacements adopt the destination cell's
-contents and dependencies while retaining the original local cell identity
-where possible. Resolve dependency-name collisions without overwriting
-unrelated user cells. Report any imported or renamed dependency cells and
-ensure all affected instances refer to the intended definitions.
+Preserve instance placement, transformations, arrays, instance properties,
+database units, and unaffected design data. Preserve top-cell names except
+when the top cell itself is selected for replacement with a differently named
+destination. Apply the naming and dependency rules below before publishing.
+
+#### Remove empty cells
+
+Before replacement selection and name-collision resolution, delete cells with
+no shapes outside TR-1um `prBoundary` (layer/datatype `235/0`), recursively
+including their descendants. A boundary rectangle alone is empty; shapes or
+text on any other layer/datatype count as content. Retain parents that reach
+nonempty descendants. Delete instances of empty cells, then their definitions,
+including empty top cells and empty embedded PCells. Cell/instance properties
+alone do not make a cell nonempty. Missing/ghost definitions are not evidence
+of emptiness and must still pass unresolved-reference validation.
+
+Repeat cleanup after replacement to remove empty imported definitions. Empty
+cells are ignored as replacement candidates and name-collision occupants.
+Keep the original input snapshot for change accounting and XOR; boundary-only
+removal can therefore produce XOR on layer 235/0. Record removed names separately
+for the before/after cleanup phases and include an empty-cell removal total.
+A deleted name may later be used by a nonempty library replacement, so do not
+infer these removals solely from the final cell-name inventory. Exclude deleted
+empty tops from the required output top set; report their absence in XOR data.
+
+#### Reuse unchanged dependencies
+
+- Before importing a replacement subcell, look for an equivalent existing
+  output definition. Prefer an equivalent original subcell over a newly
+  imported copy, including when names differ only by generated suffixes.
+  Search deterministically: exact destination name first, then original names
+  in lexical order, then previously imported definitions. Memoize comparisons
+  and reuse decisions across all replacements in a file.
+- Equivalence must include recursive shapes, text, cell/shape/instance
+  properties, hierarchy, transforms, and arrays, ignoring library context and
+  local cell names. Normalize physical coordinates on an exact common grid.
+  Empty filled-geometry XOR alone is insufficient; different text, properties,
+  or hierarchy must not be silently discarded. Unknown or unrepresentable
+  equality is not proof of equivalence; report why reuse was not established.
+- Reuse the existing cell and its existing descendants without clearing,
+  copying, renaming, regenerating, or changing their data. For example, when
+  both old and new parents reference equivalent `CHILD`, point the refreshed
+  parent at original `CHILD`; do not create `CHILD$1` or remove `CHILD`.
+- If no equivalent definition exists, import a new dependency. Use its source
+  name if available, otherwise a deterministic collision-free name. Never
+  overwrite a differing unselected cell. Other parents continue referencing
+  their original subcells. Preserve all instance transforms and properties.
+- Resolve the complete replacement plan before mutation. An original cell
+  selected for another replacement is reusable only if its planned final data
+  remains equivalent. Compare against immutable input snapshots; results must
+  not depend on selection order. Reject cycles rather than creating them.
+- Apply these rules to static and embedded generated dependencies. Live PCell
+  dependencies additionally follow the identity/parameter rules above. Keep
+  the existing restrictions on reporting unselected PCell details.
+- Remove only obsolete dependencies made unreachable by replacement, after
+  all reference redirection and reuse decisions. Never remove a reused cell,
+  a cell still referenced by an unaffected parent, or an unselected original
+  top cell. Preserving old subcells means preserving reused or still-used
+  definitions; it does not require retaining unreachable obsolete trees.
+
+#### Destination names in the saved GDS
+
+- A replaced static cell must use the exact destination cell name, excluding
+  the library prefix. `OLD->LIB/NEW` produces `NEW`, redirects every reference
+  to selected `OLD` to `NEW`, and removes the superseded `OLD` definition.
+  Do not retain `OLD` as a wrapper. This applies even if geometry is unchanged,
+  and to saved library references whose local proxy name differs from the
+  destination name. Unselected reused dependencies retain their original names.
+- Multiple original cells selecting the same library/cell share one final
+  destination definition; preserve every original placement. Count replacement
+  actions per selected original cell, but added output cells only once.
+- If the exact destination name already exists with equivalent final data,
+  reuse it. If it belongs to differing unselected static data, search every
+  static cell in all loaded libraries, regardless of name, for exact recursive
+  data equivalence under the dependency-reuse rules. Geometry alone is not
+  sufficient. Do not regenerate or implicitly replace PCells in this fallback.
+  When matches exist, replace the conflicting definition with a matching
+  library definition and redirect all its original instances. Prefer a matching
+  cell with the original name, then sort by library and cell name to choose
+  deterministically among data-equivalent matches. Report all matching
+  library/cell identities, the chosen identity, and `collision-library-match`
+  as the replacement reason. Use the matched cell name when free; otherwise
+  allocate a deterministic `$<number>` suffix for this recovered definition.
+  This is an explicit exception to exact destination naming: the originally
+  selected replacement keeps its requested name. Preserve the recovered cell's
+  geometry, text, properties, and intended top-level role. The saved GDS remains
+  context-free with embedded library geometry; reports retain library identity.
+  If no exact match exists or planned descendant changes prevent safe reuse,
+  fail that file with a name-collision diagnostic before publishing outputs.
+  Do not overwrite the differing data. Conflicting planned definitions for the
+  same destination name also fail. Resolve names as a complete plan, allowing
+  names vacated by other successful selections without order dependence.
+- For explicitly selected PCells, use the destination declaration base name
+  with deterministic variant suffixes as needed for distinct parameter sets;
+  do not retain a differently named original declaration base. Static-cell
+  exact-name requirements do not collapse distinct PCell parameter variants.
+- If a selected top cell is renamed, record the original-to-output top mapping
+  and preserve its top-level role. Reject a plan that would make an unselected
+  original top cease to be a top or introduces unintended top cells. Cleanup
+  must use the planned output top set, not a fixed set of original names.
+- Record `output_cell` for each replacement and dependency, plus dependency
+  action (`reused` or `imported`) and reason. Report original-to-output renames
+  separately from data changes: a rename alone is not a geometry modification.
+  Keep actual added/removed-name inventories and add rename/reuse/import totals
+  that reconcile with them; many originals may map to one output. Reused
+  unchanged dependencies must not inflate modified/added/removed counts.
 
 Save GDS2 with `write_context_info = False`. The output contains embedded
 geometry and ordinary cells, without library/PCell context information. A
@@ -613,8 +734,12 @@ and PCell regeneration disabled, using the geometry embedded in each file.
 Perform this in an isolated context that cannot access registered libraries;
 merely disabling context writing on the output is not sufficient.
 
-For each top-cell name in the union of before/after top cells, recursively
-collect geometry with instance transforms and arrays applied. Compute the
+Use the recorded original-to-output top mapping to pair renamed top cells;
+compare each original top against its planned output top once. Compare remaining
+unpaired names in the union of before/after top cells, reporting missing tops
+explicitly, including empty ones. A same-named non-top cell is not a matching
+top. Record both top names in the report when renamed. Recursively collect
+geometry with instance transforms and arrays applied. Compute the
 symmetric difference per layer/datatype on a common exact coordinate grid
 using KLayout's built-in `pya.Region` XOR operator (`before_region ^
 after_region`). Do not implement a custom geometric XOR algorithm.
@@ -829,6 +954,35 @@ The corresponding candidate comparison in JSON is:
 ```
 
 ### Validation requirements
+
+Regression tests for dependency reuse and naming must cover:
+
+- empty and boundary-only cells, recursive empty parents, empty tops, preservation
+  of text/drawing content and other datatypes, and cleanup before name collisions;
+- identical static subcells, nested dependencies, suffix-different names, and
+  sharing across multiple replaced parents without extra copies;
+- embedded generated subcells with no parameters; equal-parameter live PCells
+  with equal versus differing embedded data;
+- nonempty geometry differences and text/property/hierarchy-only differences,
+  exact database-unit conversion, and failed equivalence checks;
+- an unchanged parent continuing to reference an unchanged old dependency
+  when a refreshed parent needs a different version;
+- `OLD->LIB/NEW`, equal-geometry renames, many-to-one mappings, existing equal
+  destinations, differing-name collisions, and names vacated by replacements;
+- collision recovery across all libraries and differently named cells, same-name
+  recovery with a suffix, deterministic choice among equal matches, text/property
+  mismatch rejection, and unresolved collisions publishing no new output;
+- deterministic results under reordered selections, selected dependencies,
+  cycle rejection, reference redirection with arrays/transforms/properties,
+  and cleanup preserving reused cells and intended top cells;
+- renamed top-cell XOR pairing, missing empty tops, PCell destination base
+  names and variant suffixes, report parity and reconciled counts; and
+- existing mapping syntax retaining its meaning and help/errors explaining
+  original versus destination. Do not silently reinterpret reversed syntax.
+
+Save and reload the fixture outputs to verify actual GDS names and references,
+not just in-memory plans. A reuse-only refresh must leave original subcell data
+unchanged and add no duplicate dependency definitions.
 
 Tests must cover equal and differing non-library candidate data, a single
 candidate, multiple candidates with aligned comparison results, text/property
