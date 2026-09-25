@@ -293,8 +293,12 @@ database beside the input file in `.lyrdb` format.
   replacing its suffix with `.md` (default: `<summary-directory>/drc_summary.md`). If
   the JSON destination already ends in `.md`, append `.md` to avoid overwriting it.
 - The Markdown report lists each chip by GDS filename with its error count
-  and number of rules with errors, followed by per-chip rule counts. Chips
-  with zero errors are explicitly included. A final total summary shows chips
+  and number of rules with errors, followed by per-chip rule counts only for
+  files with errors. Do not include links to KLayout reports in Markdown.
+  After the totals, group all zero-error files in one final list titled
+  `Files without DRC errors`; omit this section when there are none. Do not
+  emit individual headings or `No DRC errors.` messages for clean files.
+  The initial table still includes every file. The total summary shows chips
   checked, chips with and without errors, total errors, number of rules with
   errors, and error counts per rule across all chips. Chips and rules are
   sorted by name. An empty input set produces a report with zero totals.

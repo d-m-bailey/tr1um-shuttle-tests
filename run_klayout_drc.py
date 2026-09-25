@@ -6,7 +6,6 @@ from __future__ import annotations
 from input_selection import add_input_arguments, selected_input, gds_inputs, protect_inputs, aliases, submission_path, report_destination
 
 import os
-from urllib.parse import quote
 import argparse
 from collections import Counter
 import json
@@ -35,7 +34,7 @@ def summarize_report(report_path: Path) -> dict[str, object]:
 
 
 def format_markdown_summary(summary: dict) -> str:
-    """Render per-chip counts and rule breakdowns followed by aggregate totals."""
+    """Render counts, error details, totals, and a final list of clean chips."""
     def escape(value: str) -> str:
         return (value.replace("&", "&amp;").replace("<", "&lt;")
                 .replace(">", "&gt;").replace("\\", "&#92;")
@@ -56,12 +55,9 @@ def format_markdown_summary(summary: dict) -> str:
     if not reports:
         lines.extend(["", "No chips were checked."])
     for chip, result in sorted(reports.items()):
-        lines.extend(["", f"### {escape(chip)}", ""])
-        if result.get("report"):
-            lines.extend([f"[KLayout report]({quote(result['report'])})", ""])
         if not result["violations"]:
-            lines.append("No DRC errors.")
             continue
+        lines.extend(["", f"### {escape(chip)}", ""])
         lines.extend([f"Total errors: **{result['violations']}**", "",
                       "| Rule | Errors |", "| --- | ---: |"])
         for rule, count in sorted(result["rules"].items()):
@@ -78,6 +74,10 @@ def format_markdown_summary(summary: dict) -> str:
                       "| Rule | Errors |", "| --- | ---: |"])
         for rule, count in sorted(totals.items()):
             lines.append(f"| {escape(rule)} | {count} |")
+    clean_chips = sorted(chip for chip, result in reports.items() if not result["violations"])
+    if clean_chips:
+        lines.extend(["", "## Files without DRC errors", ""])
+        lines.extend(f"- {escape(chip)}" for chip in clean_chips)
     return "\n".join(lines) + "\n"
 
 

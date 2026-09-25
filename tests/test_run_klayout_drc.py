@@ -26,9 +26,14 @@ class SummaryTests(unittest.TestCase):
             for expected in ['| a.gds | 2 | 1 |', '| b.gds | 0 | 0 |',
                              '| Chips checked | 3 |', '| Chips with errors | 2 |',
                              '| Chips without errors | 1 |', '| Total errors | 3 |',
-                             '| Width | 3 |', 'No DRC errors.']:
+                             '| Width | 3 |', '## Files without DRC errors', '- b.gds']:
                 self.assertIn(expected, md)
             self.assertGreater(md.index('## Total summary'), md.index('### c.gds'))
+            self.assertGreater(md.index('## Files without DRC errors'), md.index('## Total summary'))
+            self.assertNotIn('### b.gds', md)
+            self.assertNotIn('No DRC errors.', md)
+            self.assertNotIn('KLayout report', md)
+            self.assertNotIn('.lyrdb', md)
 
     def test_empty_summary_and_markdown_escaping(self):
         empty = format_markdown_summary({'reports': {}})
