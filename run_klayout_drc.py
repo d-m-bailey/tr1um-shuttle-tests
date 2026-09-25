@@ -115,7 +115,8 @@ def run_drc(
     rule_dir = rule_dir.resolve()
     rule_path = rule_dir / rule_name
     gds_files = gds_inputs(gds_dir)
-    report_dir = (Path(output_dir) if output_dir is not None else gds_dir) if gds_dir.is_dir() else gds_dir.parent
+    report_dir = ((Path(output_dir) if output_dir is not None else gds_dir)
+                  if gds_dir.is_dir() else report_destination(gds_dir, output_dir).parent)
     summary_path = (summary_path or report_dir / DEFAULT_SUMMARY_NAME).resolve()
     if not rule_path.is_file():
         raise FileNotFoundError(f"DRC rule file not found: {rule_path}")

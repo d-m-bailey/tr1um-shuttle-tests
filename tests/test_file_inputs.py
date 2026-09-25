@@ -100,7 +100,7 @@ class FileInputs(unittest.TestCase):
         self.gds('b.gds')
         untouched = self.output/'b.gds'; untouched.write_bytes(b'unchanged')
         self.assertEqual(refresh_files(first, self.output, catalog={}), 1)
-        summary = json.loads((self.output/'library_replace_report.json').read_text())
+        summary = json.loads((self.output/'ord-1/library_replace_report.json').read_text())
         self.assertEqual(summary['configuration']['input_type'], 'file')
         self.assertEqual(len(summary['files']), 1)
         self.assertEqual(untouched.read_bytes(), b'unchanged')
@@ -173,26 +173,33 @@ class FileInputs(unittest.TestCase):
         self.assertEqual(check_files(self.collection, output_dir=self.output), 0)
         self.assertTrue((self.output / 'ord-2/chip.collinear.lyrdb').is_file())
 
-    def test_single_report_routing_replaces_output_summary(self):
+    def test_single_report_routing_preserves_batch_summaries(self):
         source = self.gds('chip.gds')
         batch = self.output / 'library_replace_report.json'
         batch.write_text('batch sentinel')
         refresh_files(source, self.output, catalog={})
-        report = json.loads(batch.read_text())
+        self.assertEqual(batch.read_text(), 'batch sentinel')
+        report_dir = self.output / 'ord-1'
+        report = json.loads((report_dir / 'library_replace_report.json').read_text())
         self.assertEqual(len(report['files']), 1)
-        self.assertTrue((self.output / 'library_replace_report.md').is_file())
+        self.assertTrue((report_dir / 'library_replace_report.md').is_file())
         self.assertFalse((self.source / 'library_replace_report.json').exists())
         self.assertFalse((self.source / 'library_replace_report.md').exists())
-        self.assertTrue((self.output / report['files'][0]['xor']['report']).is_file())
-        self.assertTrue((self.output / report['files'][0]['output_report_path']).is_file())
+        self.assertTrue((report_dir / report['files'][0]['xor']['report']).is_file())
+        self.assertTrue((report_dir / report['files'][0]['output_report_path']).is_file())
         rule = self.root / 'run.drc'
         rule.touch()
         def fake(command, **kwargs):
             Path(next(arg[7:] for arg in command if arg.startswith('report='))).write_text('<report-database><items/></report-database>')
+        batch_drc = self.output / 'drc_summary.json'
+        batch_drc.write_text('batch DRC sentinel')
         with patch('run_klayout_drc.subprocess.run', side_effect=fake):
             run_drc(source, self.root, output_dir=self.output)
-        self.assertTrue((self.source / 'drc_summary.md').is_file())
-        self.assertFalse((self.output / 'drc_summary.json').exists())
+        self.assertEqual(batch_drc.read_text(), 'batch DRC sentinel')
+        self.assertTrue((report_dir / 'drc_summary.md').is_file())
+        self.assertFalse((self.source / 'drc_summary.md').exists())
+        drc = json.loads((report_dir / 'drc_summary.json').read_text())
+        self.assertTrue((report_dir / drc['reports']['ord-1/chip.gds']['report']).is_file())
         self.assertTrue((self.output / 'ord-1/chip.lyrdb').is_file())
 
     def test_copy_duplicate_names_and_colliding_submission_names(self):

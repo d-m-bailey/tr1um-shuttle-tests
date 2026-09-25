@@ -869,7 +869,7 @@ def refresh_files(input_dir, output_dir, technology='TR-1um', *, catalog=None,
                   library_maps=None, cell_maps=None, replace_plain=False, configuration=None, pcell_maps=None):
     input_dir, output_dir = Path(input_dir).resolve(), Path(output_dir).resolve()
     sources = gds_inputs(input_dir)
-    summary_dir = output_dir
+    summary_dir = output_dir if input_dir.is_dir() else output_dir / input_dir.parent.name
     if input_dir == output_dir:
         raise ValueError('Input and output directories must differ')
     catalog = library_catalog(technology) if catalog is None else catalog

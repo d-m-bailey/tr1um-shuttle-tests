@@ -36,6 +36,9 @@ source manifest:
 
 ## File and directory input convention
 
+All commands accepting file or directory inputs follow the same
+run-summary location convention; library refresh has no exception.
+
 The scripts use the submission-directory layout and report-location rules
 below. Existing flat directories are not automatically migrated.
 
@@ -87,10 +90,9 @@ does not mean running over directories of aggregates, rules, or PDKs.
 - JSON/Markdown summaries describe only the selected run. Replace the summary
   pair at the configured destination; do not merge earlier results or include
   stale reports from other files. For a single-file input, put generated MD/JSON
-  reports beside the selected input GDS, even if its processed GDS is written
-  elsewhere, except library refresh, which always writes summaries in its
-  output root. For directory input, put run-level MD/JSON reports in the output
-  root, not in each submission directory. This rule applies to scripts that
+  reports beside the output file. For library refresh this is the output GDS;
+  for DRC this is the per-file `.lyrdb` report. For directory input, put run-level
+  MD/JSON reports in the output root, not in each submission directory. This rule applies to scripts that
   already produce these formats; it does not add summaries to copy, conversion,
   merge, or collinear checking. Explicit report-path overrides remain available.
 - An empty directory succeeds with zero processed inputs. Scripts with run
@@ -129,12 +131,14 @@ gds/fix/ord-1/chip.gds  -> gds/mdp/ord-1/chip.mdp.gds
   explicitly supplied, use its `<submission>` subdirectory for per-file reports.
   DRC's MD/JSON run summaries still follow the single-file rule above unless
   `--summary` is explicitly provided.
-- Library refresh writes `library_replace_report.md` and `.json` in its output
-  root for both collection and single-file runs.
-  Thus a single-file refresh of `gds/base/ord-1/chip.gds` puts its run summaries
-  in `gds/fix/`, its output GDS in `gds/fix/ord-1/`, and its XOR report
-  in `gds/fix/ord-1/`. Single-file summaries replace any previous summaries
-  in that output root and contain only the selected file's results.
+- Library refresh writes `library_replace_report.md` and `.json` beside the
+  output GDS for single-file runs, or in the output root for directory
+  runs. Thus a single-file refresh of `gds/base/ord-1/chip.gds` puts its run
+  summaries in `gds/fix/ord-1/`, its output GDS in `gds/fix/ord-1/`, and its
+  XOR report in `gds/fix/ord-1/`. Single-file summaries contain only the selected
+  file's results and must not overwrite previous batch summaries in `gds/fix/`.
+  Existing summaries beside the output file may be replaced. Do not move or
+  delete reports from earlier runs at other locations.
 - In every run summary, identify directory-mode inputs by their relative path,
   such as `ord-1/chip.gds`, not basename alone. Include the submission identity
   in file-mode records as well. Markdown per-file headings and JSON keys must
@@ -161,9 +165,9 @@ compatibility selectors, conflicting selectors, and output/input aliases.
 Verify exact output names and selected-run summary counts. Test two submission
 manifests referencing the same GDS basename, nested output preservation, one-level
 GDS discovery (root-level and deeper files excluded), same-basename JSON entries,
-single-file DRC MD/JSON placement beside the input, library summaries always
-in the output root, batch summaries in the output
-root, ambiguous PCell selectors, and submission-aware ORD resolution. Include a copy run
+single-file MD/JSON placement beside the output file for both DRC and library refresh,
+preservation of existing output-root batch summaries during single-file runs,
+batch summaries in the output root, ambiguous PCell selectors, and submission-aware ORD resolution. Include a copy run
 with one manifest, a direct GDS copy, a merge updating only one mapped ORD,
 and a multi-file collinear run with findings in more than one file. Verify
 that `update_libraries` forwards selectors without adding a conflicting default.
@@ -279,7 +283,9 @@ database beside the input file in `.lyrdb` format.
 - After all DRC runs succeed, the script writes a JSON summary to
   `--summary`, or to `<summary-directory>/drc_summary.json` when `--summary` is omitted.
 - Here, `summary-directory` means the output root for a directory run or the
-  selected input file's parent for a file run. The summary contains one entry
+  per-file `.lyrdb` report's parent for a file run. With `--output-dir`, this
+  is `<output-dir>/<submission>/`; otherwise it is beside the input GDS.
+  The summary contains one entry
   per selected GDS, keyed by submission-relative path rather than basename. Each entry includes the
   report filename, total violation count, and a mapping of rule category names
   to violation counts.
@@ -569,8 +575,8 @@ Preserve input files and output basenames. Create the output directory if
 needed; in directory mode reject identical input/output directories, and in
 both modes reject output aliases of input files. Existing output GDS and generated reports may be replaced. Rerunning
 can overwrite manual corrections in `gds/fix`. A single-file run replaces only
-its submission's GDS/XOR pair and the two run summaries in the output
-root; the summaries contain only that file's results.
+its submission's GDS/XOR pair and the two run summaries beside the output
+GDS; the summaries contain only that file's results.
 
 Preserve top-cell names, instance placement, transformations, arrays, database
 units, and unaffected design data. Replacements adopt the destination cell's
@@ -631,7 +637,8 @@ from geometric XOR.
 ### JSON and Markdown replacement reports
 
 Write `library_replace_report.json` and `library_replace_report.md` in the
-output root for both directory and single-file runs. Both represent the same run and information. Use a versioned
+output GDS's directory for a single-file run, or the output root for a
+directory run. Both represent the same run and information. Use a versioned
 JSON schema (`schema_version: 2`) with run configuration, current library
 catalog/source paths, applied mappings, per-file records, and a final summary.
 The Markdown version presents per-file results first and overall totals last.
@@ -1376,7 +1383,7 @@ and save the resulting reports and summary in `gds/mdp`.
   `gds/mdp/drc_summary.json` and a human-readable summary to
   `gds/mdp/drc_summary.md`, using the same per-chip and total summary format
   as the drawing-layer DRC runner. For a non-default input location, use the
-  output root (directory mode) or input file's parent (file mode), or the
+  output root (directory mode) or per-file `.lyrdb` report's parent (file mode), or the
   explicit `--summary` destination.
   A single-file run summarizes only that file.
 - A KLayout failure stops the run, prevents the summary from being written,
