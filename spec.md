@@ -12,8 +12,9 @@ The expected end-to-end flow is:
 5. Convert the fixed GDS files from `gds/fix` to mask-data GDS files in
   `gds/mdp`.
 6. Run mask-layer DRC on the `.mdp.gds` files in `gds/mdp`.
-7. Perform extraction and LVS using the `gds/fix` and `gds/mdp` data. The
-  extraction and LVS programs and their interfaces are not yet defined.
+7. Perform extraction and paired netlist LVS using the selected drawing and
+  mask-data collections, as specified under Netlist extraction and paired LVS
+  comparison below.
 
 ### GDS-to-ORD mapping
 
@@ -1508,6 +1509,364 @@ Unit tests are required for the edge grouping and scan-line logic, including:
 
 The tests should exercise both the pure geometry functions and a small GDS
 fixture loaded through KLayout.
+
+## Netlist extraction and paired LVS comparison
+
+### Scope and programs
+
+Add `extract_netlists.py` for standalone GDS-to-SPICE extraction and
+`compare_netlists.py` for comparing two existing netlist collections.
+Extraction and comparison are independent operations: the comparer never reads
+GDS, runs extraction, or accepts extraction-rule options. Extract each input
+collection first using the appropriate drawing or mask rule, then compare the
+resulting netlists. Support drawing/drawing, mask/mask, and drawing/mask checks
+without changing comparison semantics. The purpose is to verify that layout
+edits preserve the same circuit. Use KLayout's extraction engine and
+the installed PDK SVS rule, not a separate Python comparison or text differences.
+
+Both programs run without the GUI and generate JSON and Markdown summaries.
+Do not change existing GDS, DRC reports, or PDK decks. Extraction may replace
+its generated `extracted.cir` after successful validation; comparison never
+modifies input netlists. Extraction and
+comparison use separate processes so library state and rule variables cannot
+leak between files or sides. Record the KLayout version used.
+
+### Inputs, recursive discovery, and pairing
+
+- Standalone extraction accepts `--input PATH`, a GDS file or directory.
+  Comparison accepts positional `FIRST SECOND`, both directories or both files.
+  Both comparison inputs must contain existing extracted netlists. GDS inputs
+  to the comparer are errors; extraction must be invoked separately.
+- Unlike the existing one-level GDS collection scanners, these new programs
+  recursively discover regular files at every depth, including root-level
+  files. Do not follow directory symlinks. Preserve relative paths and sort
+  deterministically. Ignore unrelated files.
+- Recognize `.gds` for extraction, case-insensitively. Directory comparison
+  discovers only files named exactly `extracted.cir`, ignoring other circuit
+  files and GDS files beside them. Direct netlist-file inputs may use `.spice`,
+  `.cir`, `.sp`, or `.extracted`, case-insensitively. These are all SPICE inputs;
+  unsupported constructs must produce explicit parse errors, never silently
+  omitted devices or unresolved subcircuits.
+- Write one `extracted.cir` in each source GDS's parent directory. For example,
+  `gds/base/ORD-123/chip.gds` produces `gds/base/ORD-123/extracted.cir`.
+  Preflight the complete extraction batch: multiple selected GDS files in one
+  directory are an error because they would overwrite the same netlist. Report
+  the conflicting source paths before running any extraction. A direct GDS
+  selection explicitly chooses the producer when a directory contains siblings.
+- Pair directory comparison inputs by exact relative parent directory, with
+  `.` representing the root itself. Thus `gds/base/ORD-123/extracted.cir` pairs
+  with `gds/fix/ORD-123/extracted.cir`. GDS basenames and `.mdp` suffixes do not
+  affect pairing. Directory names are case-sensitive. Do not provide filename
+  suffix-normalization options; every discovered netlist has the same name.
+- Direct file inputs form one explicit pair regardless of basename.
+- Compare all common keys. Report first-only and second-only keys separately,
+  including files in directories absent from the other side. Do not silently
+  skip them or claim a complete match. Extraction processes all discovered
+  inputs independently of whether a comparison counterpart exists.
+- Empty collections produce zero totals and an explicit no-pairs message;
+  their status is `no-pairs`, not a verified LVS match. Invalid roots, unreadable
+  files, unsupported direct-file types, and ambiguous keys are errors.
+
+### Independent extraction configuration
+
+`extract_netlists.py` requires `--input PATH` and `--rule PATH`. It has no
+netlist output-directory option: generated netlists always accompany their GDS.
+`compare_netlists.py` requires only its two netlist inputs and `--output-dir PATH`.
+There is no implicit PDK extraction-rule default. Each extraction invocation
+chooses its own rule; two drawing collections may use the same rule, two mask
+collections may use the same mask rule, and mixed collections use different
+rules. Rule differences never authorize relaxed comparison.
+
+Support repeatable `--rule-var NAME=VALUE` only on `extract_netlists.py`.
+Derive the required top-cell name from the GDS filename by removing the
+compound `.mdp.gds` suffix when present, otherwise the final `.gds` suffix.
+Recognize these suffixes case-insensitively. Match the remaining basename
+exactly, including case: both `chip.gds` and `chip.mdp.gds` require `chip`.
+Preserve all other basename components; do not strip arbitrary dot suffixes.
+
+Before invoking extraction, require exactly one top cell and require its name
+to equal this derived basename. A missing, differently named, or additional top
+cell is a per-file extraction error. Report the source path, expected top name,
+and actual top-cell names; do not invoke the deck or publish a new netlist for
+that file. Record the failed extraction in its manifest and summaries, continue
+with independent files, and exit with an error status. Do not rename the cell,
+select a same-named non-top cell, or fall back to another top. There is no
+`--top-cell` override. Pass the validated derived name as the reserved
+`top_cell` rule variable, and require that circuit in the extracted netlist.
+
+The supported rule contract is a KLayout batch-compatible LVS deck accepting
+`input`, `top_cell`, `extracted`, `netlist_only`, and `report` variables.
+The runner supplies absolute staged paths, sets `netlist_only=true`, and uses
+`klayout -b -r RULE -rd NAME=VALUE` through an argument list without shell
+interpolation. Reserve these variable names; reject attempts to override them.
+Reject duplicate user-variable names and malformed assignments. Omit unused
+optional variables rather than passing strings that Ruby may treat as true.
+Preserve deck-relative includes; log the command, working directory, and output.
+
+The local drawing deck at `libs.tech/klayout/tech/lvs/run.lvs` exposes this
+contract. The local `IP62/run.lvs` currently lacks equivalent batch/netlist-only
+configuration. Do not assume it is interchangeable: use an explicitly supplied
+compatible wrapper/deck for IP62, or fail with an actionable diagnostic.
+Do not edit the PDK or invent extraction rules to make a comparison pass.
+
+The initial strict reader accepts explicit SPICE subcircuits and built-in
+M/Q/R/C/D devices, `.SUBCKT`, `.ENDS`, `.END`, and `.GLOBAL`. It rejects
+includes, model-definition directives, and undefined X-device models rather than silently discarding their meaning.
+After the extraction deck produces SPICE, before validation, hashing, and
+publication, convert four-terminal `NMOS`, `NMOSE`, and `PMOS` X instances
+to native M devices. Match model names case-insensitively and change only the
+first letter of the instance name from `X` (or `x`) to `M`; for example,
+`XM$1` becomes `MM$1`. Preserve terminals in `D G S B` order, model names,
+all parameters, whitespace, line endings, and continuation lines. Leave other
+X instances and existing M instances unchanged. Record the conversion count
+in the extraction log and manifest (`mos_instances_converted`). The netlist
+hash describes the post-processed file.
+
+The extraction-validation reader also supports these MOS X calls directly
+and interprets them as four-terminal MOS devices with the exact model identity.
+Require `L` and `W`; accept `AS`,
+`AD`, `PS`, and `PD`, using KLayout's SPICE numeric parsing and SI-to-micron
+scaling (areas to square microns). Preserve escaped net names. Compare all six
+parameters, including area/perimeter parameters that KLayout normally treats
+as secondary. Apply the same parameter policy to native M devices. Reject
+unknown parameters, unsupported model calls, and incorrect terminal counts;
+do not ignore parameters in strict reader mode. This model-reader adaptation
+is explicitly authorized and is not permission to relax connectivity checks.
+
+Parameters on subcircuit instances are valid and must not cause a blanket
+fatal error. This includes resistor and CSIO model calls. Pass non-MOS
+subcircuit parameters to the KLayout reader for resolution. This removes the
+parameter-presence check only: unresolved model definitions and unsupported
+reader semantics must still be reported; do not silently ignore parameters.
+
+The extraction-validation reader also recognizes `F_RS`, `F_RR`, and `F_CSIO` as device model
+subcircuits without requiring `.SUBCKT` definitions. `F_RS` has terminals
+`A B`; `F_RR` and `F_CSIO` have terminals `A B W` (bulk last). Resistor
+parameters are `R`, `L`, `W`, and `M`. CSIO parameters are `C`, `A`, `P`,
+`L`, `W`, `X`, `Y`, and `M`. Preserve model identities and all terminals;
+enable all listed parameters for comparison without added tolerances.
+`M` defaults to one and other omitted parameters to zero. Convert SPICE
+length/perimeter values to microns and area to square microns. Preserve the
+PDK writer's already-micron `X`/`Y` dimensions without additional scaling;
+resistance, capacitance, and multiplicity retain their parsed numeric values.
+CSIO terminal roles are distinct. Reject unsupported parameters, incorrect
+terminal counts, and unrecognized undefined models. Record these mappings
+in extraction manifests and comparison configuration. Extracted SPICE remains
+unchanged, including its parameterized X-device representation.
+
+Extraction must accept additional instance/device parameters that are not in
+the Python reader's parameter lists. Parameter validation belongs to the LVS
+rule file. Preserve the extracted SPICE verbatim, including these parameters.
+For structural validation and device counts only, the extraction reader may
+omit unknown parameters from its temporary in-memory representation. Record
+this validation scope in the extraction manifest; successful extraction is not
+an LVS pass. Comparison delegates reading and parameter validation to the
+installed PDK `run_svs.lvs` deck; the Python extraction reader is not a
+comparison preflight check. Terminal-count checks,
+required model parameters, syntax checks, and requested-top validation remain.
+
+A zero process exit code is insufficient. Require a newly generated netlist
+at the requested path and parse it successfully with KLayout. A missing output,
+empty file, missing requested circuit, failed extraction, or parse error is an
+extraction error. A parsed netlist with no circuits is also an error; a valid
+circuit with zero devices is permitted and must be reported as such. Never
+reuse a stale netlist after an unsuccessful run.
+
+### KLayout LVS comparison policy
+
+Run the installed PDK deck `$HOME/TR-1um-prod/libs.tech/klayout/tech/lvs/run_svs.lvs`
+for every pair, using a fresh KLayout batch process. `--rule PATH` may select
+another compatible PDK SVS deck; `--klayout` selects the executable. Pass absolute
+paths via `-rd target_netlist=FIRST`, `-rd schematic=SECOND`, and `-rd report=REPORT`.
+Also pass `-rd input=FIRST_GDS` to provide layout context for the LVS engine
+without repeating device extraction. Resolve FIRST_GDS from the first netlist's
+extraction manifest `source`; without a manifest, require exactly one GDS file
+beside that netlist. Missing or ambiguous source GDS files are comparison errors.
+Record the selected GDS path and SHA-256 in the comparison result.
+
+`--alternate-spice-dir DIR` optionally retries a default mismatch with each
+SPICE file immediately in DIR, sorted by filename. Each retry starts from the
+original first netlist and replaces complete `.SUBCKT`/`.ENDS` blocks by
+case-insensitive subcircuit name using that alternate file. If any subcircuit
+in an alternate is absent from the original first netlist, silently skip the
+entire alternate file: do not run LVS, print a result, or include an attempt
+in the summaries. Reject duplicate, nested, or unterminated definitions and
+empty alternate definition sets.
+Text outside alternate subcircuit blocks is not imported. Original netlists,
+manifests, GDS files, and alternates are never modified. Modified netlists live
+only in temporary attempt directories. Continue to use the original first GDS
+as layout context and verify provenance against the original netlists.
+
+Print the default result and each attempted result as `KEY: STATUS BASENAME`
+(omit BASENAME for the default). Stop at the first match. Execution errors in
+the default comparison do not trigger retries; errors in an alternate are
+reported and remaining alternates are tried. Store alternate logs and reports
+under `pairs/KEY/alternates/FILENAME/`. When an alternate matches, JSON and
+Markdown summaries report only that successful result, identifying the
+alternate, its hash, replaced subcircuits, and modified-netlist hash. If none
+matches, report every attempt and its artifacts; the pair is an error if any
+attempt errored, otherwise a mismatch. Totals count pairs, not attempts.
+The runner does not implement a second comparison engine or custom comparison
+reader. Device handling, parameter checks, alignment, simplification, tolerances,
+and port policy belong to the PDK deck. Do not override its switches implicitly.
+The Python reader used to validate extraction is not used to validate comparison
+inputs; retain file existence, hashes, and provenance checks only.
+
+Execute the unmodified deck by its absolute path, preserving its relative include
+resolution. Use a separate staged working directory per pair so fixed-name
+outputs such as `svs_report.txt` cannot collide across pairs. Save `lvs.log`,
+`comparison.lvsdb`, and `svs_report.txt` when produced under
+`<output-dir>/pairs/<relative-directory>/`. Record actual artifact paths in the
+JSON summary and show failure artifact paths in Markdown. No layout marker
+coordinates are promised for standalone-netlist comparison.
+
+Use the deck's explicit pass/fail messages with process status: a nonzero exit
+or runtime error is an execution error, not a mismatch or match. A zero exit
+without a definitive result, or with conflicting results, is also an error.
+Recognize the deck's `INFO : Congratulations! Netlists match.` / `Schematic-vs-Schematic
+comparison PASSED.` messages and its `ERROR : Netlists don't match` / `Mismatch
+found. Generating report...` messages. Never fall back to the former Python
+comparer. Preserve logs on failure and distinguish old report artifacts from
+new outputs. Record the selected deck path/hash and KLayout version.
+
+Do not edit or repair the PDK deck implicitly. Incompatibilities or runtime errors
+in that deck are surfaced in the per-pair log and summary. Counts and detailed
+circuit diagnostics are reported only when supplied by the deck; do not invent
+per-circuit pass/fail results from console message counts.
+
+### Outputs and summaries
+
+The comparison output root contains comparison diagnostics and summaries only;
+it never creates or modifies input netlists. Extraction writes `extracted.cir`
+and `extraction.log` beside each selected GDS. Any retained extraction database
+also belongs beside that GDS under the reserved name `extraction.lvsdb`.
+Stage artifacts in temporary paths and publish successful outputs beside the
+source. This in-source output placement is intentional; generated artifacts
+are not GDS and must not be selected by subsequent extraction scans.
+Reject output paths that alias a source GDS or comparison input through a
+symlink or hard link. Comparison artifacts remain beneath its output root,
+which must not be nested within either input collection. Explicit summary
+paths must also not overwrite any source or per-file artifact.
+
+Write `lvs_summary.json` and `lvs_summary.md` for comparison, and
+`extraction_summary.json` / `extraction_summary.md` for standalone extraction.
+For directory extraction, put the extraction summaries at the selected input
+root; for a direct GDS, put them beside that GDS. Comparison summaries go under
+its explicit output root. Support `--summary PATH` to override the JSON destination, deriving the Markdown
+path as in the DRC runner. Create parent directories. Atomically publish staged
+successful artifacts and summary files; failed items must identify pre-existing
+artifacts as stale rather than results of this run. Continue with independent
+pairs after per-pair errors. Summaries describe only the current invocation.
+
+Use JSON `schema_version: 1` with configuration, ordered per-item records, and
+totals. Extraction configuration records its resolved GDS input, rule path and
+content hash, rule variables, filename-derived expected top, and KLayout version. Comparison
+configuration records both netlist inputs, relative-directory pairing, the SVS
+deck path/hash, deck-controlled comparison policy, and KLayout version. Hash the entry deck; do not claim that
+this hash covers all included PDK files. Logs retain extraction details.
+
+Also write `extraction_manifest.json` beside each GDS so provenance survives
+single-file reruns and custom summary destinations. This per-directory manifest
+is authoritative for that `extracted.cir`; run summaries describe only the
+current batch and must not override a newer per-directory manifest. Record the
+source GDS path/hash as well as netlist path/hash and extraction status.
+
+An extraction manifest is a producer record: record the relative netlist path,
+content hash, and success/failure for every attempted input. If a compared
+netlist directory contains an extraction manifest, validate the netlist against
+it (and the source GDS hash when the source is available) and
+report failed, missing, or stale outputs as errors rather than comparing old
+artifacts. Discover extraction manifests recursively as well as `extracted.cir`, so
+failed extraction directories are reported even when no netlist was published.
+Publish a failed-status manifest when extraction fails; a previous netlist
+may remain on disk but must not be accepted as a successful current result.
+For externally supplied netlists without a manifest, comparison is allowed;
+record that extraction provenance was not verified. The comparer must not
+restart failed extraction or choose a rule on the user's behalf.
+
+Each comparison record includes its relative key, both netlist paths and hashes,
+available extraction provenance and its verification status,
+`status` (`match`, `mismatch`, `error`, `only-first`, or `only-second`), circuit
+pair results, circuit/net/device counts when provided by the PDK deck, structured diagnostics,
+warnings, and errors. Counts are descriptive and are not the equality test.
+Extraction records include source, rule, expected and actual top names, output path, counts,
+status, log, warnings, and errors.
+
+Totals reconcile discovered files on each side, paired items, matches,
+mismatches, errors, and first-only and second-only items. The separate extraction
+summary counts discovered GDS files, extraction attempts, successes, and failures.
+A failed producer-manifest entry yields one comparison-item error, not both an
+error and a mismatch. Count diagnostics separately from failed
+pairs and failed circuits; do not present logger message counts as DRC errors.
+
+LVS Markdown item headings, overview labels, and successful-file entries include
+the ORD directory identifier and source GDS filename (for example,
+`ORD-260530-005051-01 — chip.gds`). Use the first source GDS when available,
+otherwise the available extraction manifest; retain the item key if unavailable.
+Markdown starts with an overview table of every pair/unpaired item and status,
+then details failures, mismatches, and missing counterparts, followed by totals.
+Group successful matches in one final list, without repetitive success sections.
+Use the same arrangement for standalone extraction failures and successful files.
+Escape filenames and diagnostics consistently with the DRC summary. No KLayout
+report hyperlinks are required. Keep artifact paths in JSON and plain-text
+Markdown fields where useful.
+
+### Exit status and tests
+
+- `0`: at least one comparison pair, all matched, and no unpaired files/errors;
+  standalone extraction succeeds for all discovered files, including zero files.
+- `1`: LVS mismatches or unpaired files, without execution errors.
+- `2`: preflight, extraction, parsing, provenance-validation, or execution errors (highest priority).
+- `3`: comparison found no pairs and no unpaired files or errors.
+
+Tests must cover recursive and direct-file discovery, common and missing
+subdirectories, directory-based pairing independent of GDS names, multiple GDS
+files targeting one `extracted.cir`, case-sensitive directory names,
+path safety, independent extraction invocations with distinct rules/variables,
+filename-derived top validation (matching, mismatched, missing, multiple tops,
+case differences, `.GDS` extensions, and `.mdp.gds` stems), rejection of top-name
+overrides, rejection of GDS by the comparer, paths with spaces, failed commands,
+stale producer manifests/outputs, source GDS edits after extraction, single-file
+reruns superseding older root summaries, external netlists without manifests, and
+no-circuit output.
+Use small synthetic decks for executable extraction fixtures, not production
+PDK availability. Compare equal connectivity with different ordering/net names,
+changed connections, parameters, device types, missing or renamed ports/tops,
+valid zero-device circuits, unsupported SPICE, and incompatible device models.
+Verify deterministic JSON/Markdown parity, reconciled totals, failure-first
+presentation, grouped matches, all exit statuses, and continuation after errors.
+End-to-end tests must run extraction independently on two collections, then
+invoke the comparer using real KLayout APIs. Cover drawing/drawing, mask/mask,
+and mixed rule fixtures. In particular, corresponding `gds/base/ORD/chip.gds`
+and `gds/fix/ORD/chip.gds` must produce matching extracted netlists when edits
+preserve the circuit; a connectivity or device-parameter change must fail.
+
+### Netlist workflow commands
+
+```sh
+# Extract original and edited drawing collections independently.
+.venv/bin/python extract_netlists.py --input gds/base \
+  --rule /path/to/drawing/run.lvs
+.venv/bin/python extract_netlists.py --input gds/fix \
+  --rule /path/to/drawing/run.lvs
+
+# Confirm corresponding edited layouts still represent the same circuit.
+.venv/bin/python compare_netlists.py gds/base gds/fix \
+  --output-dir reports/base-vs-fix
+
+# Independently extract mask data, then compare it with drawing extraction.
+.venv/bin/python extract_netlists.py --input gds/mdp \
+  --rule /path/to/batch-compatible-ip62/run.lvs
+.venv/bin/python compare_netlists.py gds/fix gds/mdp \
+  --output-dir reports/fix-vs-mdp
+
+# The same comparer handles two separately extracted mask collections.
+.venv/bin/python compare_netlists.py gds/mdp-before gds/mdp-after \
+  --output-dir reports/mask-before-vs-after
+```
+
+Reference: KLayout's [LVS overview](https://www.klayout.de/doc/manual/lvs_overview.html)
+and [netlist input/output documentation](https://www.klayout.de/doc-qt5/manual/lvs_io.html).
 
 ## Mask-layer DRC
 
