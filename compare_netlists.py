@@ -248,6 +248,10 @@ def run(first, second, output, summary_path=None, rule=DEFAULT_RULE, klayout="kl
                    policy='Installed PDK run_svs.lvs controls reading, normalization, parameters, ports, and comparison'),
                    items=items, totals=totals, status='no-pairs' if not items else 'completed')
     write_summary(summary_path, summary, 'LVS summary')
+    if first.is_dir():
+        projects_with_errors = sum(totals[status] for status in
+                                   ('mismatch', 'error', 'only-first', 'only-second'))
+        print(f"Projects with errors: {projects_with_errors}", flush=True)
     return 2 if totals['error'] else 1 if any(totals[k] for k in ('mismatch', 'only-first', 'only-second')) else 0 if totals['pairs'] else 3
 
 
