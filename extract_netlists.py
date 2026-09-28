@@ -127,7 +127,7 @@ def run(input_path, rule, variables=None, klayout='klayout', summary_path=None):
     version_process = subprocess.run([klayout, '-v'], capture_output=True, text=True, check=True)
     version = version_process.stdout.strip() or version_process.stderr.strip()
     items = []
-    for source in sources:
+    for index, source in enumerate(sources, start=1):
         # Fresh Python worker prevents library and parser state leaking across files.
         with tempfile.TemporaryDirectory(prefix='extraction-worker-') as directory:
             request, response = Path(directory) / 'request.json', Path(directory) / 'result.json'
@@ -144,7 +144,7 @@ def run(input_path, rule, variables=None, klayout='klayout', summary_path=None):
                 record = json.loads(response.read_text())
         record['key'] = source.relative_to(root).as_posix()
         items.append(record)
-        print(f"{record['key']}: {record['status']}", flush=True)
+        print(f"{index}/{len(sources)} Extracting {record['key']}: {record['status']}", flush=True)
     summary = dict(schema_version=1, configuration=dict(input=str(input_path), rule=str(rule),
                    rule_sha256=digest(rule), rule_variables=variables, klayout_version=version,
                    python_klayout_version=kdb.__version__), items=items,

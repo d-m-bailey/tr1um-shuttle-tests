@@ -183,7 +183,22 @@ def run(first, second, output, summary_path=None, rule=DEFAULT_RULE, klayout="kl
     version = version_run.stdout.strip() or version_run.stderr.strip()
     output.mkdir(parents=True, exist_ok=True)
     items = []
-    for key in sorted(left.keys() | right.keys()):
+    keys = sorted(left.keys() | right.keys())
+    for index, key in enumerate(keys, start=1):
+        gds_name = 'GDS unavailable'
+        for side in (left, right):
+            if key not in side:
+                continue
+            try:
+                manifest = side[key].parent / 'extraction_manifest.json'
+                if manifest.is_file():
+                    gds_name = Path(json.loads(manifest.read_text())['source']).name
+                else:
+                    gds_name = source_gds(side[key]).name
+                break
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        display = f"{index}/{len(keys)} Comparing {key}/{gds_name}"
         row = dict(key=key, first=str(left[key]) if key in left else None,
                    second=str(right[key]) if key in right else None, errors=[], warnings=[])
         try:
@@ -196,7 +211,7 @@ def run(first, second, output, summary_path=None, rule=DEFAULT_RULE, klayout="kl
             else:
                 row.update(compare_pair(left[key], right[key], output / 'pairs' / key, rule, klayout))
                 if row['status'] == 'mismatch' and alternates:
-                    print(f"{key}: mismatch", flush=True)
+                    print(f"{display}: mismatch", flush=True)
                     attempts = [dict(row)]
                     for alternate in alternates:
                         try:
@@ -208,7 +223,7 @@ def run(first, second, output, summary_path=None, rule=DEFAULT_RULE, klayout="kl
                         except Exception as exc:
                             attempt = dict(status='error', errors=[str(exc)], alternate=alternate.stem,
                                            alternate_file=str(alternate))
-                        print(f"{key}: {attempt['status']} {alternate.stem}", flush=True)
+                        print(f"{display}: {attempt['status']} {alternate.stem}", flush=True)
                         attempts.append(attempt)
                         if attempt['status'] == 'match':
                             row = dict(key=key, first=str(left[key]), second=str(right[key]), **attempt)
@@ -222,7 +237,7 @@ def run(first, second, output, summary_path=None, rule=DEFAULT_RULE, klayout="kl
         except Exception as exc:
             row.update(status='error', errors=[str(exc)])
         items.append(row)
-        print(f"{key}: {row['status']}", flush=True)
+        print(f"{display}: {row['status']}", flush=True)
     totals = dict(first_files=len(left), second_files=len(right), pairs=len(left.keys() & right.keys()))
     totals.update({status: sum(r['status'] == status for r in items)
                    for status in ('match', 'mismatch', 'error', 'only-first', 'only-second')})

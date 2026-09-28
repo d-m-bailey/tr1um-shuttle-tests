@@ -78,7 +78,8 @@ def format_markdown_summary(summary: dict) -> str:
     if clean_chips:
         lines.extend(["", "## Files without DRC errors", ""])
         lines.extend(f"- {escape(chip)}" for chip in clean_chips)
-    return "\n".join(lines) + "\n"
+    from markdown_summary import mask_error_codes
+    return mask_error_codes("\n".join(lines) + "\n")
 
 
 def write_summary(summary_path: Path, reports: list[Path], sources: list[Path] | None = None) -> None:
@@ -127,7 +128,8 @@ def run_drc(
     protect_inputs([summary_path, markdown_path, *[report_destination(p, output_dir).with_suffix('.lyrdb') for p in gds_files]], gds_files)
 
     reports = []
-    for gds_path in gds_files:
+    files_with_errors = 0
+    for index, gds_path in enumerate(gds_files, start=1):
         report_path = report_destination(gds_path, output_dir).with_suffix(".lyrdb")
         report_path.parent.mkdir(parents=True, exist_ok=True)
         command = [
@@ -142,13 +144,18 @@ def run_drc(
             "-rd",
             f"skip_warnings={'true' if skip_warnings else 'false'}",
         ]
-        print(f"Running DRC: {gds_path.name} -> {report_path.name}")
+        progress = f"{index}/{len(gds_files)} " if gds_dir.is_dir() else ""
+        print(f"{progress}Running DRC: {gds_path.name} -> {report_path.name}", flush=True)
         subprocess.run(command, check=True)
+        errors = summarize_report(report_path)['violations']
+        files_with_errors += errors > 0
+        print(f"Total errors: {errors} ({gds_path.name})", flush=True)
         reports.append(report_path)
 
     write_summary(summary_path, reports, gds_files)
     print(f"Wrote DRC summary: {summary_path}")
     print(f"Processed {len(gds_files)} GDS file(s).")
+    print(f"Files with errors: {files_with_errors}", flush=True)
     return len(gds_files)
 
 

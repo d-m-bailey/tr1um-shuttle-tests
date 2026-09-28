@@ -715,6 +715,11 @@ Save GDS2 with `write_context_info = False`. The output contains embedded
 geometry and ordinary cells, without library/PCell context information. A
 subsequent run on these outputs cannot recover original library identity;
 use original submissions in `gds/base` for repeatable refreshes.
+Always perform this save for every successfully processed file, including
+files with no replacements or data changes; do not copy the original GDS or
+skip writing unchanged layouts. Library reports retain the source library and
+source cell supplying replacement data, not the final embedded-cell location.
+Disabling Save Context must not change report provenance or change accounting.
 
 Distinguish replacement actions from actual changes:
 

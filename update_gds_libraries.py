@@ -948,6 +948,8 @@ def process_file(source, output, catalog, library_maps, cell_maps, replace_plain
         gds = stage / source.name
         options = pya.SaveLayoutOptions()
         options.format = 'GDS2'
+        # Always serialize, even for unchanged layouts, to freeze library/PCell
+        # data. Report provenance remains the selected source library and cell.
         options.write_context_info = False
         layout.write(str(gds), options)
         saved, metadata = read_plain(gds)
@@ -1092,7 +1094,8 @@ def markdown_report(report):
     table(['Metric', 'Count'], report['summary'].items())
     lines.extend(['', '### Overall PCell usage by library'])
     usage_table(report['pcell_usage'])
-    return '\n'.join(lines) + '\n'
+    from markdown_summary import mask_error_codes
+    return mask_error_codes('\n'.join(lines) + '\n')
 
 
 def refresh_files(input_dir, output_dir, technology='TR-1um', *, catalog=None,

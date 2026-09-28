@@ -132,7 +132,8 @@ def write_summary(path, summary, title):
         lines += ['', '## Successful files', ''] + ['- ' + escape(key) for key in good]
     js, md = summary_paths(path)
     atomic_json(js, summary)
-    atomic_text(md, '\n'.join(lines) + '\n')
+    from markdown_summary import mask_error_codes
+    atomic_text(md, mask_error_codes('\n'.join(lines) + '\n'))
 
 
 MOS_MODELS = {'NMOS', 'NMOSE', 'PMOS'}
