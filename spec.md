@@ -1689,6 +1689,29 @@ extraction manifest `source`; without a manifest, require exactly one GDS file
 beside that netlist. Missing or ambiguous source GDS files are comparison errors.
 Record the selected GDS path and SHA-256 in the comparison result.
 
+`--pre-align-hook FILE` optionally selects a Ruby hook for the installed SVS
+deck. Expand `~` and resolve relative paths against the invocation directory;
+require an existing file before launching KLayout. Pass its absolute path as
+`-rd pre_align_hook=FILE` on the default comparison and every alternate retry.
+Protect the hook against output-path collisions and record its path and SHA-256
+in summary configuration and each executed attempt. Omit the variable when
+no hook is selected. The runner does not modify or generate the PDK deck.
+
+The deck executes the hook in its LVS context after loading both netlists and
+before alignment, using `instance_eval(File.read(hook_path), hook_path, 1)`.
+Hooks must log every netlist adjustment with the side, circuit, and action using
+`puts` or stderr. The runner captures both streams in that attempt's `lvs.log`,
+including hook diagnostics and exceptions; arbitrary silent mutations cannot
+be inferred by the runner. Hook exceptions fail the attempt through the normal
+SVS error handling. Original netlist files remain unchanged.
+
+The supplied `flatten_generated_pins.rb` hook selects non-top circuits with
+more than half their pins unnamed or named `$` followed by digits (optionally
+preceded by a backslash). Selection on either side applies to both sides by
+exact circuit name; protect names that are top-level on either side. Collect
+selections before flattening, and log candidate pin counts, protected circuits,
+and each circuit flattened on each side.
+
 `--alternate-spice-dir DIR` optionally retries a default mismatch with each
 SPICE file immediately in DIR, sorted by filename. Each retry starts from the
 original first netlist and replaces complete `.SUBCKT`/`.ENDS` blocks by

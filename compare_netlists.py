@@ -74,10 +74,14 @@ def replace_subcircuits(original, alternate):
     return result, [n.decode(errors='replace') for n in sorted(replacements)]
 
 
-def compare_pair(first, second, output, rule=DEFAULT_RULE, klayout='klayout', alternate=None):
+def compare_pair(first, second, output, rule=DEFAULT_RULE, klayout='klayout', alternate=None, pre_align_hook=None):
     """Run the installed PDK SVS deck unchanged in an isolated working directory."""
     first, second, output, rule = [Path(p).resolve() for p in (first, second, output, rule)]
     verified = [provenance(first), provenance(second)]
+    if pre_align_hook is not None:
+        pre_align_hook = Path(pre_align_hook).expanduser().resolve()
+        if not pre_align_hook.is_file():
+            raise ValueError(f'Missing pre-align hook: {pre_align_hook}')
     if not rule.is_file():
         raise ValueError(f'Missing SVS rule: {rule}')
     if not first.is_file() or not second.is_file():
@@ -87,6 +91,8 @@ def compare_pair(first, second, output, rule=DEFAULT_RULE, klayout='klayout', al
     record = dict(provenance=verified, first_sha256=digest(first), second_sha256=digest(second),
                   diagnostics=[], errors=[], warnings=[], rule=str(rule), rule_sha256=digest(rule),
                   log=str(output / 'lvs.log'), input_gds=str(input_gds), input_gds_sha256=digest(input_gds))
+    if pre_align_hook is not None:
+        record.update(pre_align_hook=str(pre_align_hook), pre_align_hook_sha256=digest(pre_align_hook))
     with tempfile.TemporaryDirectory(prefix='.svs-', dir=output) as directory:
         stage = Path(directory)
         report = stage / 'comparison.lvsdb'
@@ -102,6 +108,8 @@ def compare_pair(first, second, output, rule=DEFAULT_RULE, klayout='klayout', al
                    '-rd', f'input={input_gds}',
                    '-rd', f'target_netlist={target}', '-rd', f'schematic={second}',
                    '-rd', f'report={report}']
+        if pre_align_hook is not None:
+            command += ['-rd', f'pre_align_hook={pre_align_hook}']
         record.update(command=command, working_directory=str(stage))
         try:
             process = subprocess.run(command, cwd=stage, capture_output=True, text=True)
@@ -146,7 +154,7 @@ def collect(path):
     return {p.parent.relative_to(path).as_posix(): p.parent / 'extracted.cir' for p in files}
 
 
-def run(first, second, output, summary_path=None, rule=DEFAULT_RULE, klayout="klayout", alternate_spice_dir=None):
+def run(first, second, output, summary_path=None, rule=DEFAULT_RULE, klayout="klayout", alternate_spice_dir=None, pre_align_hook=None):
     first, second, output = map(lambda p: Path(p).resolve(), (first, second, output))
     if first.is_file() != second.is_file():
         raise ValueError('Use two files or two directories')
@@ -157,6 +165,10 @@ def run(first, second, output, summary_path=None, rule=DEFAULT_RULE, klayout="kl
     if not rule.is_file():
         raise ValueError(f'Missing SVS rule: {rule}')
     left, right = collect(first), collect(second)
+    if pre_align_hook is not None:
+        pre_align_hook = Path(pre_align_hook).expanduser().resolve()
+        if not pre_align_hook.is_file():
+            raise ValueError(f'Missing pre-align hook: {pre_align_hook}')
     alternates = []
     if alternate_spice_dir is not None:
         alternate_spice_dir = Path(alternate_spice_dir).resolve()
@@ -170,6 +182,8 @@ def run(first, second, output, summary_path=None, rule=DEFAULT_RULE, klayout="kl
     inputs = list(left.values()) + list(right.values())
     manifests = [p.parent / 'extraction_manifest.json' for p in inputs]
     protected = inputs + manifests + alternates
+    if pre_align_hook is not None:
+        protected.append(pre_align_hook)
     for root in (first, second):
         if root.is_dir():
             protected += discover(root, lambda p: p.suffix.lower() in ('.gds', '.lyrdb') or p.name == 'extraction.log')
@@ -209,7 +223,8 @@ def run(first, second, output, summary_path=None, rule=DEFAULT_RULE, klayout="kl
             if key not in left or key not in right:
                 row['status'] = 'only-second' if key not in left else 'only-first'
             else:
-                row.update(compare_pair(left[key], right[key], output / 'pairs' / key, rule, klayout))
+                row.update(compare_pair(left[key], right[key], output / 'pairs' / key, rule, klayout,
+                                        pre_align_hook=pre_align_hook))
                 if row['status'] == 'mismatch' and alternates:
                     print(f"{display}: mismatch", flush=True)
                     attempts = [dict(row)]
@@ -217,7 +232,7 @@ def run(first, second, output, summary_path=None, rule=DEFAULT_RULE, klayout="kl
                         try:
                             attempt = compare_pair(left[key], right[key],
                                                    output / 'pairs' / key / 'alternates' / alternate.name,
-                                                   rule, klayout, alternate)
+                                                   rule, klayout, alternate, pre_align_hook=pre_align_hook)
                         except AlternateNotApplicable:
                             continue
                         except Exception as exc:
@@ -245,6 +260,8 @@ def run(first, second, output, summary_path=None, rule=DEFAULT_RULE, klayout="kl
     summary = dict(schema_version=1, configuration=dict(first=str(first), second=str(second),
                    klayout_version=version, rule=str(rule), rule_sha256=digest(rule),
                    alternate_spice_dir=str(alternate_spice_dir) if alternate_spice_dir else None,
+                   pre_align_hook=str(pre_align_hook) if pre_align_hook else None,
+                   pre_align_hook_sha256=digest(pre_align_hook) if pre_align_hook else None,
                    policy='Installed PDK run_svs.lvs controls reading, normalization, parameters, ports, and comparison'),
                    items=items, totals=totals, status='no-pairs' if not items else 'completed')
     write_summary(summary_path, summary, 'LVS summary')
@@ -263,12 +280,14 @@ def main():
     parser.add_argument('--summary', type=Path)
     parser.add_argument('--rule', type=Path, default=DEFAULT_RULE, help='PDK SVS deck (default: ~/TR-1um-prod/libs.tech/klayout/tech/lvs/run_svs.lvs)')
     parser.add_argument('--klayout', default='klayout')
+    parser.add_argument('--pre-align-hook', type=Path,
+                        help='Ruby hook executed by the SVS deck before align; hook output is saved in lvs.log')
     parser.add_argument('--alternate-spice-dir', type=Path,
                         help='Retry mismatches with subcircuit definitions from each alternate SPICE file')
     args = parser.parse_args()
     try:
         return run(args.first, args.second, args.output_dir, args.summary, args.rule, args.klayout,
-                   args.alternate_spice_dir)
+                   args.alternate_spice_dir, args.pre_align_hook)
     except Exception as exc:
         print(f'Error: {exc}', file=sys.stderr)
         return 2
