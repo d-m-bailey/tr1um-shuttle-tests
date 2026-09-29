@@ -43,13 +43,19 @@ def find_gds_files(directory: str | os.PathLike[str], recursive: bool = False):
 
 
 def load_manifest_entries(manifest_path: Path):
-    """Return the user entries from the project manifest that have ORD mapping."""
+    """Return user and system TEG entries with source-directory mappings."""
     if not manifest_path.exists():
         raise FileNotFoundError(f"Manifest not found: {manifest_path}")
 
     manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
     entries = manifest_data.get("entries", [])
-    return [entry for entry in entries if isinstance(entry, dict) and entry.get("type") == "user" and entry.get("orderId")]
+    return [entry for entry in entries if isinstance(entry, dict) and
+            ((entry.get("type") == "user" and entry.get("orderId")) or
+             (entry.get("type") == "teg" and entry.get("githubId")))]
+
+
+def submission_id(entry):
+    return entry.get('githubId') if entry.get('type') == 'teg' else entry.get('orderId')
 
 
 def resolve_local_source_path(order_id: str, source_dir: Path) -> Path | None:
@@ -126,6 +132,8 @@ def merge_manifest_cells_to_aggregate(top_file_path, output_file_path, source_di
         return next((name for key, name in ORDER_TO_LOCAL_GDS.items() if order_key(key) == order_key(order)), None)
 
     def candidates(entry):
+        if entry.get('type') == 'teg':
+            return [p for p in sources if p.parent.name == entry['githubId']]
         order = entry.get('orderId')
         submission = [p for p in sources if order_key(p.parent.name) == order_key(order)]
         local_name = mapped_name(order)
@@ -135,7 +143,7 @@ def merge_manifest_cells_to_aggregate(top_file_path, output_file_path, source_di
             if len(submission) == 1:
                 return submission
             return [p for p in submission if local_name and name_matches(p)]
-        known_orders = {order_key(e.get("orderId")) for e in manifest_entries}
+        known_orders = {order_key(submission_id(e)) for e in manifest_entries}
         matches = [p for p in sources if local_name and name_matches(p)
                    and order_key(p.parent.name) not in known_orders
                    and not order_key(p.parent.name).startswith('ord_')]
@@ -151,7 +159,11 @@ def merge_manifest_cells_to_aggregate(top_file_path, output_file_path, source_di
         inferred = source_dir.parent.name
         requested = order_id if order_id is not None else inferred
         entries = [entry for entry in manifest_entries
-                   if order_key(entry.get('orderId')) == order_key(requested)]
+                   if ((order_id is not None and entry.get('type') == 'user'
+                        and order_key(entry.get('orderId')) == order_key(requested)) or
+                       (order_id is None and
+                        (entry.get('type') == 'teg' and entry.get('githubId') == inferred or
+                         entry.get('type') == 'user' and order_key(entry.get('orderId')) == order_key(inferred))))]
         method = 'explicit --order-id' if order_id is not None else 'submission directory'
         if not entries and order_id is None and not order_key(inferred).startswith('ord_'):
             method = 'filename fallback'
@@ -161,12 +173,12 @@ def merge_manifest_cells_to_aggregate(top_file_path, output_file_path, source_di
         diagnostic = (f'Source {source_dir}; inferred ORD={inferred!r}; '
                       f'requested ORD={requested!r}; matching via {method}; manifest={manifest_path}')
         if len(entries) != 1:
-            matches = [(entry.get('orderId'), entry.get('gdsTopCell')) for entry in entries]
-            reason = 'no matching ORD entry' if not entries else 'multiple matching ORD entries'
+            matches = [(submission_id(entry), entry.get('gdsTopCell')) for entry in entries]
+            reason = 'no matching submission entry' if not entries else 'multiple matching submission entries'
             raise ValueError(f'{diagnostic}: {reason}; matches={matches}. '
                              'Check the submission directory and manifest, or use --order-id for an explicit target.')
         if not entries[0].get('gdsTopCell'):
-            raise ValueError(f"{diagnostic}: ORD {entries[0]['orderId']} has no gdsTopCell")
+            raise ValueError(f"{diagnostic}: submission {submission_id(entries[0])} has no gdsTopCell")
         selections = [(entries[0], [source_dir])]
     if not sources:
         print('No source GDS files selected; aggregate unchanged.')
@@ -178,14 +190,14 @@ def merge_manifest_cells_to_aggregate(top_file_path, output_file_path, source_di
     processed = 0
 
     for entry, matches in selections:
-        order_id = entry.get("orderId")
+        order_id = submission_id(entry)
         target_cell_name = entry.get("gdsTopCell")
         if not target_cell_name:
-            cprint(f"Warning: manifest entry with orderId {order_id} has no gdsTopCell; skipping.", "yellow", file=sys.stderr)
+            cprint(f"Warning: manifest submission {order_id} has no gdsTopCell; skipping.", "yellow", file=sys.stderr)
             continue
 
         if len(matches) != 1:
-            cprint(f'Warning: no unique source for ORD {order_id} under {source_dir}; candidates={[str(p) for p in candidates(entry)]}; check submission directories and manifest; skipping.', 'yellow', file=sys.stderr)
+            cprint(f'Warning: no unique source for submission {order_id} under {source_dir}; candidates={[str(p) for p in candidates(entry)]}; check submission directories and manifest; skipping.', 'yellow', file=sys.stderr)
             continue
         source_gds_path = matches[0]
 

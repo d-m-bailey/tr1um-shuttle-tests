@@ -1194,11 +1194,20 @@ The mapping is therefore:
 
 #### `replace` mode
 
-- The script reads the aggregate GDS layout and loads the user entries from the
-  project manifest.
-- For each selected manifest entry that has an `orderId` and a `gdsTopCell`,
+- The script reads the aggregate GDS layout and loads user and system TEG entries
+  from the project manifest. User entries use `orderId`; `type: teg` entries
+  use `githubId` (for example `000_system`) as their source-directory identifier.
+  No per-directory manifest is required.
+- For a TEG entry, select exactly one GDS from the matching source subdirectory;
+  its filename may differ from the manifest's original `gdsFile`. Missing or
+  ambiguous sources produce a warning and are skipped, without guessing.
+  A single GDS whose parent directory matches the TEG `githubId` also maps to
+  that entry. `--order-id` remains an explicit user-entry selector.
+- For each selected manifest entry that has a source identifier and a `gdsTopCell`,
   resolve the source GDS from the selected directory or use the explicit source
   file. File mode updates only its mapped aggregate cell in either merge mode.
+  TEG mapping applies to both `replace` and `hierarchy` modes and uses the
+  manifest's `gdsTopCell` (for example `tr_1um_000_system_teg`) as the target.
 - If the selected source file is missing, the script prints an error and moves
   on to the next entry.
 - If the aggregate cell is not present, the script prints an error and moves on.
