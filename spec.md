@@ -1715,7 +1715,7 @@ be inferred by the runner. Hook exceptions fail the attempt through the normal
 SVS error handling. Original netlist files remain unchanged.
 
 The supplied `flatten_generated_pins.rb` hook selects non-top circuits with
-more than half their pins unnamed or named `$` followed by digits (optionally
+at least one pin unnamed or named `$` followed by digits (optionally
 preceded by a backslash). Selection on either side applies to both sides by
 exact circuit name; protect names that are top-level on either side. Collect
 selections before flattening, and log candidate pin counts, protected circuits,
@@ -1738,7 +1738,7 @@ Print the default result and each attempted result as `KEY: STATUS BASENAME`
 (omit BASENAME for the default). Stop at the first match. Execution errors in
 the default comparison do not trigger retries; errors in an alternate are
 reported and remaining alternates are tried. Store alternate logs and reports
-under `pairs/KEY/alternates/FILENAME/`. When an alternate matches, JSON and
+under `<output-dir>/KEY/alternates/FILENAME/`. When an alternate matches, JSON and
 Markdown summaries report only that successful result, identifying the
 alternate, its hash, replaced subcircuits, and modified-netlist hash. If none
 matches, report every attempt and its artifacts; the pair is an error if any
@@ -1753,7 +1753,7 @@ Execute the unmodified deck by its absolute path, preserving its relative includ
 resolution. Use a separate staged working directory per pair so fixed-name
 outputs such as `svs_report.txt` cannot collide across pairs. Save `lvs.log`,
 `comparison.lvsdb`, and `svs_report.txt` when produced under
-`<output-dir>/pairs/<relative-directory>/`. Record actual artifact paths in the
+`<output-dir>/<relative-directory>/`. Record actual artifact paths in the
 JSON summary and show failure artifact paths in Markdown. No layout marker
 coordinates are promised for standalone-netlist comparison.
 
@@ -1996,3 +1996,54 @@ its configured output directory, PDK path, and explicit `LIB->TR-1um_frame`
 mapping. Use its default input only when no selector was supplied. Do not
 unconditionally append `--input-dir gds/base` when forwarding `--input`.
 Do not run the update as part of changing this specification.
+
+## `check_netlist_ports.py`
+
+Accept one positional input: a SPICE netlist file or a directory. Recursively
+discover files named exactly `extracted.cir` for directory inputs. Check all
+discovered files, including non-ORD directories, without modifying them or
+running extraction/LVS. Use the shared extraction-validation reader with
+unknown parameters allowed and no simplification or generated-pin creation.
+Require exactly one top-level circuit and exactly 16 pins on that circuit.
+Print count/total, file, top circuit, observed port count, and PASS/FAIL; list
+pin names for count failures. Report malformed netlists and ambiguous top
+circuits as errors, continuing to remaining files. Print final counts.
+Exit 0 when all pass, 1 for incorrect port counts, 2 for read/structure errors
+(taking precedence over count failures), or 3 when no netlists are found.
+
+## `run_cvc.py`
+
+Accept a single extracted SPICE file or recursively discover `extracted.cir`
+under a directory. Use `--tech-dir` (default
+`/Users/kanobailey/github/extra_be_checks/tech/TR-1um`) for `spi2cdl`, `cvcrc`,
+`cvc.models`, and default `cvc.power`; use `--cvc` to select the installed
+`cvc_rv` executable. Determine the unique top circuit from the netlist.
+Recover its exact case from the converted CDL's `.SUBCKT` declaration before
+setting DESIGN_NAME: the KLayout reader normalizes names, but CVC is case
+sensitive. Reject absent or ambiguous matching declarations.
+Convert with the technology's spi2cdl and publish `extracted.cdl` beside the
+input. Run CVC in an isolated working directory with DESIGN_NAME set to the
+netlist top, PDK to the technology directory name, and LVS_ROOT to its
+parent's parent. Use a local cvc.power when present, otherwise the technology
+power file. Preserve input netlists. If CVC exits zero but its report lacks a
+completion marker or error total, inspect the exact top-level CDL port names
+for joined names such as `P1|VSS`. Create a local cvc.power from the selected
+power file: rename the matching supply definition to the joined port and
+comment other member definitions with a leading `#`. Update `@name` voltage
+references consistently. For groups without a supply, retain the first matching
+definition only if all matching settings agree. Reject multiple supply
+definitions or ambiguous/conflicting definitions rather than choosing silently.
+Only exact member definitions are eligible; wildcard rules are left untouched.
+Back up any existing local power file before replacing it. Never modify the
+technology power file. Retry CVC once with the adjusted local file, recording
+the changes and backup path in JSON and retaining both attempts' process output
+in cvc_run.log. Without applicable changes, keep the original incomplete-report
+error. A successful retry still requires completion and total markers.
+Save CVC-produced cvc.* artifacts beside the input, excluding the staged power
+file; save captured process output and errors in cvc_run.log. A completed check
+requires zero process exit status and CVC End and Total markers in cvc.log.
+Report violations separately from execution errors, continue after per-file
+failures, and write cvc_summary.json and cvc_summary.md in the input directory
+(or file parent). Print progress and a final count of projects with errors.
+Exit 0 for clean checks, 1 for violations, 2 for execution/input errors, and
+3 for no input files. Do not run checks merely when installing this program.

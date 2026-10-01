@@ -187,9 +187,9 @@ def run(first, second, output, summary_path=None, rule=DEFAULT_RULE, klayout="kl
     for root in (first, second):
         if root.is_dir():
             protected += discover(root, lambda p: p.suffix.lower() in ('.gds', '.lyrdb') or p.name == 'extraction.log')
-    artifacts = [output / 'pairs' / key / filename for key in left.keys() & right.keys()
+    artifacts = [output / key / filename for key in left.keys() & right.keys()
                  for filename in ('lvs.log', 'comparison.lvsdb', 'svs_report.txt')]
-    artifacts += [output / 'pairs' / key / 'alternates' / alt.name / filename
+    artifacts += [output / key / 'alternates' / alt.name / filename
                   for key in left.keys() & right.keys() for alt in alternates
                   for filename in ('lvs.log', 'comparison.lvsdb', 'svs_report.txt')]
     protect([*summary_paths(summary_path), *artifacts], protected + [rule])
@@ -198,6 +198,20 @@ def run(first, second, output, summary_path=None, rule=DEFAULT_RULE, klayout="kl
     output.mkdir(parents=True, exist_ok=True)
     items = []
     keys = sorted(left.keys() | right.keys())
+    display_roots = [p if p.is_dir() else p.parent for p in (first, second)]
+    # Single-file inputs include the shared submission directory; omit that
+    # common suffix to expose the two collections being compared.
+    if first.is_file():
+        while (display_roots[0] != display_roots[1]
+               and display_roots[0].name == display_roots[1].name
+               and all(p != p.parent for p in display_roots)):
+            display_roots = [p.parent for p in display_roots]
+    def display_path(path):
+        try:
+            return path.relative_to(Path.cwd()).as_posix()
+        except ValueError:
+            return str(path)
+    first_label, second_label = map(display_path, display_roots)
     for index, key in enumerate(keys, start=1):
         gds_name = 'GDS unavailable'
         for side in (left, right):
@@ -212,7 +226,8 @@ def run(first, second, output, summary_path=None, rule=DEFAULT_RULE, klayout="kl
                 break
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-        display = f"{index}/{len(keys)} Comparing {key}/{gds_name}"
+        display = (f"{index}/{len(keys)} Comparing {gds_name} "
+                   f"of {first_label} to {second_label}")
         row = dict(key=key, first=str(left[key]) if key in left else None,
                    second=str(right[key]) if key in right else None, errors=[], warnings=[])
         try:
@@ -223,7 +238,7 @@ def run(first, second, output, summary_path=None, rule=DEFAULT_RULE, klayout="kl
             if key not in left or key not in right:
                 row['status'] = 'only-second' if key not in left else 'only-first'
             else:
-                row.update(compare_pair(left[key], right[key], output / 'pairs' / key, rule, klayout,
+                row.update(compare_pair(left[key], right[key], output / key, rule, klayout,
                                         pre_align_hook=pre_align_hook))
                 if row['status'] == 'mismatch' and alternates:
                     print(f"{display}: mismatch", flush=True)
@@ -231,7 +246,7 @@ def run(first, second, output, summary_path=None, rule=DEFAULT_RULE, klayout="kl
                     for alternate in alternates:
                         try:
                             attempt = compare_pair(left[key], right[key],
-                                                   output / 'pairs' / key / 'alternates' / alternate.name,
+                                                   output / key / 'alternates' / alternate.name,
                                                    rule, klayout, alternate, pre_align_hook=pre_align_hook)
                         except AlternateNotApplicable:
                             continue
