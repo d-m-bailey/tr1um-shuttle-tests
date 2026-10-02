@@ -2028,9 +2028,11 @@ parent's parent. Use a local cvc.power when present, otherwise the technology
 power file. Preserve input netlists. If CVC exits zero but its report lacks a
 completion marker or error total, inspect the exact top-level CDL port names
 for joined names such as `P1|VSS`. Create a local cvc.power from the selected
-power file: rename the matching supply definition to the joined port and
-comment other member definitions with a leading `#`. Update `@name` voltage
-references consistently. For groups without a supply, retain the first matching
+power file: convert the matching supply definition into an alias, for example
+`#define VSS power 0.0`, and add `P1|VSS power VSS`. Comment other member
+definitions (such as P1) with a leading `#`. Leave existing voltage references
+such as `min@VSS` unchanged. Reject an already-defined alias with the same name
+rather than creating a duplicate. For groups without a supply, retain the first matching
 definition only if all matching settings agree. Reject multiple supply
 definitions or ambiguous/conflicting definitions rather than choosing silently.
 Only exact member definitions are eligible; wildcard rules are left untouched.
@@ -2047,3 +2049,30 @@ failures, and write cvc_summary.json and cvc_summary.md in the input directory
 (or file parent). Print progress and a final count of projects with errors.
 Exit 0 for clean checks, 1 for violations, 2 for execution/input errors, and
 3 for no input files. Do not run checks merely when installing this program.
+
+CVC summary JSON records whether a non-default (per-directory) cvc.power was
+used and the nonzero category lines from the final `CVC: Error Counts` block.
+The Markdown overview marks non-default power usage even for successful checks.
+For completed checks with violations, per-file details show those nonzero lines
+in a text block, excluding `CVC: Total:` and zero-count categories, instead of
+status/mismatch and log-path listings. For non-default power files, show a
+unified diff against the technology default instead of the local power path,
+including for successful checks. Record this diff in JSON at run time so it
+describes the configuration used. Explicitly state when a local file has no
+content differences. Retain the source power path in JSON for provenance.
+Execution errors retain diagnostic messages and log paths.
+
+CVC summary item labels use the source GDS basename (without `.gds`) instead
+of `extracted.cir`, retaining the relative submission directory. Prefer the
+extraction manifest's source path, then the unique sibling GDS, then the parsed
+top name; fall back to the input stem if none is available. Apply the labels
+consistently to Markdown, JSON item keys, and console status lines.
+
+For every CVC project with violations or execution errors, include relative
+Markdown links to its local cvc.power and the current run's cvc.error when
+available. Copy the default power file beside the netlist on failure if no
+local file exists; never overwrite existing local definitions. After CVC
+execution, decompress cvc.error.gz to cvc.error before publishing artifacts,
+retaining the compressed original too. Record the error-file path in JSON.
+Do not link stale error files from previous runs when the current run did not
+produce one. Preserve power diffs and nonzero error-category details.

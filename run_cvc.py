@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Convert extracted.cir to CDL and run CVC for one file or a directory tree."""
 import argparse
+import difflib
+import gzip
 import json
 import os
 from pathlib import Path
@@ -13,6 +15,40 @@ import tempfile
 from netlist_tools import atomic_text, discover, read_netlist, write_summary, protect, summary_paths
 
 DEFAULT_TECH = Path('/Users/kanobailey/github/extra_be_checks/tech/TR-1um')
+
+
+def gds_basename(source, row):
+    """Prefer extraction provenance, including when CVC fails before reading top."""
+    manifest = source.parent / 'extraction_manifest.json'
+    try:
+        gds = json.loads(manifest.read_text()).get('source')
+        if gds:
+            return Path(gds).stem
+    except (OSError, ValueError, TypeError):
+        pass
+    candidates = sorted(p for p in source.parent.iterdir()
+                        if p.is_file() and p.suffix.lower() == '.gds')
+    if len(candidates) == 1:
+        return candidates[0].stem
+    return row.get('top', source.stem)
+
+
+def error_count_lines(report_text):
+    """Return nonzero categories from the last error-count block, excluding Total."""
+    lines = report_text.splitlines()
+    starts = [i for i, line in enumerate(lines) if line.strip() == 'CVC: Error Counts']
+    if not starts:
+        return []
+    result = []
+    for line in lines[starts[-1] + 1:]:
+        match = re.match(r'^CVC:\s*(.+?):\s*(\d+)\s*$', line)
+        if not match:
+            continue
+        if match[1].strip() == 'Total':
+            break
+        if int(match[2]):
+            result.append(line.rstrip())
+    return result
 
 
 def adjusted_power(cdl, top, power_text):
@@ -42,7 +78,9 @@ def adjusted_power(cdl, top, power_text):
         words = line.split()
         if len(words) >= 2 and not words[0].startswith('#'):
             definitions.setdefault(words[0], []).append((i, words[1]))
-    changes, replacements = [], {}
+    aliases = {words[1] for line in lines if len(words := line.split()) >= 2
+               and words[0] == '#define'}
+    changes = []
     for port in ports:
         if '|' not in port or port in definitions:
             continue
@@ -60,19 +98,22 @@ def adjusted_power(cdl, top, power_text):
         if not supplies and len({tuple(lines[i].split()[1:]) for _, i, _ in matches}) > 1:
             raise ValueError(f'Conflicting input definitions for {port}')
         name, index, _ = chosen
-        lines[index] = re.sub(r'^(\s*)\S+', lambda m: m[1] + port, lines[index], count=1)
+        if supplies:
+            if name in aliases:
+                raise ValueError(f'Power alias already defined: {name}')
+            # Keep the supply name available to all existing voltage expressions.
+            definition = lines[index].lstrip().rstrip('\r\n')
+            lines[index] = f'#define {definition}\n{port} power {name}\n'
+            aliases.add(name)
+        else:
+            lines[index] = re.sub(r'^(\s*)\S+', lambda m: m[1] + port, lines[index], count=1)
         commented = []
         for other, i, _ in matches:
-            replacements[other] = port
             if i != index:
                 lines[i] = '#' + lines[i]
                 commented.append(other)
-        changes.append(dict(port=port, retained=name, commented=commented))
-    # Voltage expressions such as min@VSS must refer to the renamed supply.
-    for i, line in enumerate(lines):
-        if line.lstrip().startswith('#'):
-            continue
-        lines[i] = re.sub(r'@([^\s@]+)', lambda m: '@' + replacements.get(m[1], m[1]), line)
+        changes.append(dict(port=port, retained=name, commented=commented,
+                            alias=name if supplies else None))
     return ''.join(lines), changes
 
 
@@ -89,6 +130,12 @@ def check_one(source, tech, executable, *, retry=True):
         power = source.parent / 'cvc.power'
         power = power if power.is_file() else tech / 'cvc.power'
         row['power_file'] = str(power)
+        row['non_default_power'] = power != tech / 'cvc.power'
+        if row['non_default_power']:
+            row['power_diff'] = list(difflib.unified_diff(
+                (tech / 'cvc.power').read_text().splitlines(),
+                power.read_text().splitlines(), fromfile='default cvc.power',
+                tofile='local cvc.power', lineterm='', n=2))
         with tempfile.TemporaryDirectory(prefix='.cvc-', dir=source.parent) as directory:
             stage = Path(directory)
             # Use a simple staged filename: the technology shell script does
@@ -119,10 +166,17 @@ def check_one(source, tech, executable, *, retry=True):
             row['returncode'] = result.returncode
             report = stage / 'cvc.log'
             report_text = report.read_text(errors='replace') if report.exists() else ''
+            row['error_count_lines'] = error_count_lines(report_text)
+            compressed_error = stage / 'cvc.error.gz'
+            if compressed_error.is_file():
+                with gzip.open(compressed_error, 'rb') as incoming, (stage / 'cvc.error').open('wb') as outgoing:
+                    shutil.copyfileobj(incoming, outgoing)
             for artifact in stage.iterdir():
                 if artifact.is_file() and artifact.name.startswith('cvc.') and artifact.name != 'cvc.power':
                     protect([source.parent / artifact.name], [source, power, *tech.iterdir()])
                     artifact.replace(source.parent / artifact.name)
+                    if artifact.name == 'cvc.error':
+                        row['error_file'] = str(source.parent / artifact.name)
             totals = re.findall(r'^CVC: Total:.*?([0-9]+)\s*$', report_text, re.M)
             if result.returncode:
                 raise ValueError(f'cvc_rv exited {result.returncode}; see cvc_run.log')
@@ -156,6 +210,16 @@ def check_one(source, tech, executable, *, retry=True):
     except Exception as exc:
         row['errors'] = [str(exc)]
         log += '\nError: ' + str(exc) + '\n'
+    if row['status'] in ('error', 'mismatch'):
+        local_power = source.parent / 'cvc.power'
+        try:
+            if not local_power.exists():
+                protect([local_power], [source, *tech.iterdir()])
+                shutil.copyfile(tech / 'cvc.power', local_power)
+            row['power_file'] = str(local_power)
+        except Exception as exc:
+            row['errors'].append(f'Could not save local cvc.power: {exc}')
+            row['status'] = 'error'
     atomic_text(source.parent / 'cvc_run.log', log)
     return row
 
@@ -176,7 +240,9 @@ def run(input_path, tech=DEFAULT_TECH, executable='cvc_rv'):
     items = []
     for index, source in enumerate(sources, 1):
         row = check_one(source, tech, executable)
-        row['key'] = str(source.relative_to(root)) if root.is_dir() else source.name
+        basename = gds_basename(source, row)
+        parent = source.parent.relative_to(root) if root.is_dir() else Path(source.parent.name)
+        row['key'] = (parent / basename).as_posix()
         items.append(row)
         print(f'{index}/{len(sources)} Checking CVC {row["key"]}: {row["status"]}' +
               (f' ({row["violations"]} errors)' if 'violations' in row else ''), flush=True)

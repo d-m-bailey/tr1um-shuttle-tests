@@ -77,6 +77,29 @@ def escape(value):
 
 
 def write_summary(path, summary, title):
+    def cvc_links(row):
+        if title != 'CVC summary':
+            return []
+        from urllib.parse import quote
+        links = []
+        for field, label in (('power_file', 'cvc.power'), ('error_file', 'cvc.error')):
+            if row.get(field):
+                target = Path(row[field])
+                if target.is_file():
+                    relative = os.path.relpath(target, summary_paths(path)[1].parent)
+                    links.append(f'[{label}]({quote(relative, safe="/")})')
+        return ['', ' · '.join(links), ''] if links else []
+
+    def power_details(row):
+        if title != 'CVC summary' or not row.get('non_default_power'):
+            return []
+        diff = row.get('power_diff')
+        if diff:
+            return ['Changes from default cvc.power:', '', '```diff', *diff, '```', '']
+        message = ('No content differences from default cvc.power.' if diff == []
+                   else 'Power-file changes were not recorded in this result.')
+        return [message, '']
+
     def item_label(row):
         label = row['key']
         if title != 'LVS summary':
@@ -102,11 +125,28 @@ def write_summary(path, summary, title):
     lines = [f'# {title}', '', '| Item | Status |', '| --- | --- |']
     for row in summary['items']:
         label = row['status'] + (' ' + row['alternate'] if row.get('alternate') else '')
+        if title == 'CVC summary' and row.get('non_default_power'):
+            label += ' (non-default cvc.power)'
         lines.append(f"| {escape(item_label(row))} | {escape(label)} |")
     for row in summary['items']:
         if row['status'] in ('match', 'success'):
+            details = power_details(row)
+            if details:
+                lines += ['', f"## {escape(item_label(row))}", '', *details]
+            continue
+        if title == 'CVC summary' and row['status'] == 'mismatch':
+            lines += ['', f"## {escape(item_label(row))}", '']
+            lines += power_details(row)
+            details = row.get('error_count_lines', [])
+            if details:
+                lines += ['```text', *details, '```']
+            else:
+                lines += ['Nonzero CVC category counts unavailable.']
+            lines += cvc_links(row)
             continue
         lines += ['', f"## {escape(item_label(row))}", '', f"Status: {row['status']}", '']
+        lines += power_details(row)
+        lines += cvc_links(row)
         for field in ('log', 'report', 'detail_report'):
             if row.get(field):
                 lines.append(f"{field}: {escape(row[field])}")
