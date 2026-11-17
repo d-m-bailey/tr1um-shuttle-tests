@@ -176,7 +176,7 @@ def write_summary(path, summary, title):
     atomic_text(md, mask_error_codes('\n'.join(lines) + '\n'))
 
 
-MOS_MODELS = {'NMOS', 'NMOSE', 'PMOS'}
+MOS_MODELS = {'NMOS', 'NMOSE', 'PMOS', 'MNE', 'MPE'}
 MOS_PARAMETERS = {'L', 'W', 'AS', 'AD', 'PS', 'PD'}
 MOS_READER_POLICY = {'models': sorted(MOS_MODELS), 'terminal_order': ['D', 'G', 'S', 'B'],
                      'compared_parameters': sorted(MOS_PARAMETERS), 'format': 'X model calls or native M devices'}

@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -140,8 +141,6 @@ def compare_pair(first, second, output, rule=DEFAULT_RULE, klayout='klayout', al
             if artifact.is_file():
                 artifact.replace(output / filename)
                 record[key] = str(output / filename)
-            elif (output / filename).exists():
-                record.setdefault('stale_artifacts', []).append(str(output / filename))
     return record
 
 
@@ -187,12 +186,19 @@ def run(first, second, output, summary_path=None, rule=DEFAULT_RULE, klayout="kl
     for root in (first, second):
         if root.is_dir():
             protected += discover(root, lambda p: p.suffix.lower() in ('.gds', '.lyrdb') or p.name == 'extraction.log')
-    artifacts = [output / key / filename for key in left.keys() & right.keys()
+    artifacts = [output / key / filename for key in left.keys() | right.keys()
                  for filename in ('lvs.log', 'comparison.lvsdb', 'svs_report.txt')]
     artifacts += [output / key / 'alternates' / alt.name / filename
                   for key in left.keys() & right.keys() for alt in alternates
                   for filename in ('lvs.log', 'comparison.lvsdb', 'svs_report.txt')]
     protect([*summary_paths(summary_path), *artifacts], protected + [rule])
+    # Cleanup removes whole alternate result trees, including attempts that
+    # will not be retried this time. Never remove an input or summary with them.
+    for key in left.keys() | right.keys():
+        directory = output / key / 'alternates'
+        for source in protected + [rule, *summary_paths(summary_path)]:
+            if Path(source).resolve().is_relative_to(directory.resolve()):
+                raise ValueError(f'Alternate results directory contains a protected file: {source}')
     version_run = subprocess.run([klayout, '-v'], capture_output=True, text=True, check=True)
     version = version_run.stdout.strip() or version_run.stderr.strip()
     output.mkdir(parents=True, exist_ok=True)
@@ -231,6 +237,14 @@ def run(first, second, output, summary_path=None, rule=DEFAULT_RULE, klayout="kl
         row = dict(key=key, first=str(left[key]) if key in left else None,
                    second=str(right[key]) if key in right else None, errors=[], warnings=[])
         try:
+            pair_output = output / key
+            for filename in ('lvs.log', 'comparison.lvsdb', 'svs_report.txt'):
+                (pair_output / filename).unlink(missing_ok=True)
+            old_alternates = pair_output / 'alternates'
+            if old_alternates.is_symlink():
+                old_alternates.unlink()
+            elif old_alternates.exists():
+                shutil.rmtree(old_alternates)
             # Check failed producer manifests even when the other side is absent.
             for side in (left, right):
                 if key in side:

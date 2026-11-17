@@ -1609,8 +1609,9 @@ select a same-named non-top cell, or fall back to another top. There is no
 `top_cell` rule variable, and require that circuit in the extracted netlist.
 
 The supported rule contract is a KLayout batch-compatible LVS deck accepting
-`input`, `top_cell`, `extracted`, `netlist_only`, and `report` variables.
-The runner supplies absolute staged paths, sets `netlist_only=true`, and uses
+`input`, `top_cell`, `extracted`, `netlist_only`, `no_combine`, and `report` variables.
+The runner supplies absolute staged paths, sets `netlist_only=true` and
+`no_combine=true` (disable device combining during extraction), and uses
 `klayout -b -r RULE -rd NAME=VALUE` through an argument list without shell
 interpolation. Reserve these variable names; reject attempts to override them.
 Reject duplicate user-variable names and malformed assignments. Omit unused
@@ -1626,18 +1627,24 @@ Do not edit the PDK or invent extraction rules to make a comparison pass.
 The initial strict reader accepts explicit SPICE subcircuits and built-in
 M/Q/R/C/D devices, `.SUBCKT`, `.ENDS`, `.END`, and `.GLOBAL`. It rejects
 includes, model-definition directives, and undefined X-device models rather than silently discarding their meaning.
-After the extraction deck produces SPICE, before validation, hashing, and
-publication, convert four-terminal `NMOS`, `NMOSE`, and `PMOS` X instances
-to native M devices. Match model names case-insensitively and change only the
-first letter of the instance name from `X` (or `x`) to `M`; for example,
-`XM$1` becomes `MM$1`. Preserve terminals in `D G S B` order, model names,
-all parameters, whitespace, line endings, and continuation lines. Leave other
-X instances and existing M instances unchanged. Record the conversion count
-in the extraction log and manifest (`mos_instances_converted`). The netlist
-hash describes the post-processed file.
+Preserve the SPICE produced by the extraction deck unchanged through validation,
+hashing, and publication. The LVS setup supports four-terminal `NMOS`, `NMOSE`,
+`PMOS`, `MNE`, and `MPE` X instances directly, so do not remove or replace their `X` (or `x`)
+instance prefix; for example, `XM$1` remains `XM$1`. Preserve terminal order,
+model names, all parameters, whitespace, line endings, and continuation lines.
+Existing native M instances also remain unchanged. The netlist hash describes
+the unchanged extracted SPICE. Do not emit MOS-prefix conversion messages or
+the `mos_instances_converted` field in new extraction manifests. Existing
+manifests containing that legacy field remain readable. Previously extracted
+M instances are not reverse-converted; rerun extraction to obtain the deck's
+current output.
 
 The extraction-validation reader also supports these MOS X calls directly
 and interprets them as four-terminal MOS devices with the exact model identity.
+Current extraction uses `MNE` in place of `NMOSE` and also emits `MPE`.
+Retain `NMOSE` support for older extractions; do not rename models or treat
+`NMOSE` and `MNE` as equivalent in the reader. Model equivalence belongs to
+the LVS rule file.
 Require `L` and `W`; accept `AS`,
 `AD`, `PS`, and `PD`, using KLayout's SPICE numeric parsing and SI-to-micron
 scaling (areas to square microns). Preserve escaped net names. Compare all six
@@ -1791,8 +1798,13 @@ For directory extraction, put the extraction summaries at the selected input
 root; for a direct GDS, put them beside that GDS. Comparison summaries go under
 its explicit output root. Support `--summary PATH` to override the JSON destination, deriving the Markdown
 path as in the DRC runner. Create parent directories. Atomically publish staged
-successful artifacts and summary files; failed items must identify pre-existing
-artifacts as stale rather than results of this run. Continue with independent
+successful artifacts and summary files. Before processing each comparison key,
+delete its previous `lvs.log`, `comparison.lvsdb`, `svs_report.txt`, and entire
+`alternates/` result directory, including attempts not used this time. Do this
+before per-pair validation so a failed validation cannot leave old results.
+Reject cleanup paths that would remove protected inputs or summary files.
+Extraction failures must identify pre-existing artifacts as stale rather than
+results of this run. Continue with independent
 pairs after per-pair errors. Summaries describe only the current invocation.
 
 Use JSON `schema_version: 1` with configuration, ordered per-item records, and

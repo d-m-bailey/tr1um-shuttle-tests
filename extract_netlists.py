@@ -12,35 +12,13 @@ from netlist_tools import (PASSIVE_READER_POLICY, MOS_READER_POLICY, atomic_json
                            read_netlist, summary_paths, write_summary)
 from update_gds_libraries import read_plain
 
-RESERVED = {'input', 'top_cell', 'extracted', 'netlist_only', 'report'}
+RESERVED = {'input', 'top_cell', 'extracted', 'netlist_only', 'no_combine', 'report'}
 ARTIFACTS = ('extracted.cir', 'extraction.log', 'extraction.lvsdb', 'extraction_manifest.json')
 
 
 def top_name(path):
     name = Path(path).name
     return name[:-8] if name.lower().endswith('.mdp.gds') else name[:-4]
-
-
-def normalize_mos_instances(path):
-    """Change only the X prefix of four-terminal MOS model calls to M."""
-    lines = path.read_bytes().splitlines(keepends=True)
-    statements = []
-    for index, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped or stripped.startswith(b'*'):
-            continue
-        if stripped.startswith(b'+') and statements:
-            statements[-1][1] += b' ' + stripped[1:]
-        else:
-            statements.append([index, stripped])
-    changed = 0
-    for index, statement in statements:
-        if re.match(rb'(?i)^X\S*(?:\s+\S+){4}\s+(?:NMOS|NMOSE|PMOS)(?=\s|$)', statement):
-            lines[index] = re.sub(rb'^(\s*)[Xx]', rb'\1M', lines[index], count=1)
-            changed += 1
-    if changed:
-        path.write_bytes(b''.join(lines))
-    return changed
 
 
 def rule_variables(values):
@@ -76,7 +54,8 @@ def extract_one(source, rule, variables, klayout, version):
             staged_netlist = stage / 'extracted.cir'
             staged_report = stage / 'extraction.lvsdb'
             params = dict(variables, input=str(source), top_cell=record['expected_top'],
-                          extracted=str(staged_netlist), netlist_only='true', report=str(staged_report))
+                          extracted=str(staged_netlist), netlist_only='true',
+                          no_combine='true', report=str(staged_report))
             command = [klayout, '-b', '-r', str(rule)]
             for key, value in sorted(params.items()):
                 command += ['-rd', f'{key}={value}']
@@ -88,9 +67,7 @@ def extract_one(source, rule, variables, klayout, version):
                 raise ValueError(f'KLayout extraction exited {process.returncode}; see {log_path}')
             if not staged_netlist.is_file():
                 raise ValueError('Deck did not generate extracted.cir; use a batch-compatible netlist-only deck')
-            converted = normalize_mos_instances(staged_netlist)
-            record['mos_instances_converted'] = converted
-            log += f'\nPost-processing: converted {converted} MOS instance prefixes from X to M.\n'
+            # Validate in memory and publish the deck's original SPICE bytes unchanged.
             netlist = read_netlist(staged_netlist, allow_unknown_parameters=True)
             tops = {c.name for c in netlist.top_circuits()}
             # SPICE uses case-insensitive circuit identifiers; the GDS check above is exact.
